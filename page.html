@@ -439,6 +439,11 @@ async function loadGroups() {
   byI = new Map(groups.map(g => [g.i, g]));
   const keys = new Set(groups.map(g => g.key));
   for (const k of [...expanded]) if (!keys.has(k)) expanded.delete(k);
+  // Don't open on (or stay on) an empty tab: switch to the first one with something in it.
+  if (!groups.some(g => g.cat === cat)) {
+    const first = CATS.find(([c]) => groups.some(g => g.cat === c));
+    if (first) { cat = first[0]; cur = null; }
+  }
   renderTabs();
   renderList();
 }
