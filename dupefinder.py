@@ -1,6 +1,6 @@
 """Dupe Finder: a small native window picks the root, scans and applies
 changes with progress; the selection UI is a local web page that opens when the scan is done.
-Run: .venv\\Scripts\\python.exe dupefinder.py [root]"""
+Run: python dupefinder.py [root]"""
 
 import ctypes
 import datetime
@@ -23,7 +23,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import core
 from core import (CAT_SHORT, CATS, DEFAULT_GENERIC, _block, _idents, analyse, build_rows,
-                  detach, finalize, hash_candidates, human, recycle_path, remove_path, scan, setup_theme,
+                  detach, finalize, hash_candidates, human, recycle_path, remove_path, scan,
                   unique_path)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -527,7 +527,7 @@ class Launcher(tk.Tk):
     def __init__(self, root_dir):
         super().__init__()
         self.title("Dupe Finder")
-        self.dpi, self.base_font = setup_theme(self)
+        self.dpi = self.winfo_fpixels("1i") / 96  # fonts scale with the display; pixel sizes don't
         self.geometry(f"{self.px(900)}x{self.px(460)}")
         self.model = Model()
         self.model.on_commit = lambda plan, recycle, cleanup: self.q.put(("apply", plan, recycle, cleanup))
@@ -555,7 +555,7 @@ class Launcher(tk.Tk):
         e.grid(row=0, column=1, sticky="we", padx=self.px(6))
         e.bind("<Return>", lambda ev: self.start_scan())
         ttk.Button(f, text="Browse…", command=self._browse).grid(row=0, column=2)
-        self.scan_btn = ttk.Button(f, text="Scan", command=self.start_scan, style="Accent.TButton")
+        self.scan_btn = ttk.Button(f, text="Scan", command=self.start_scan)
         self.scan_btn.grid(row=0, column=3, padx=(self.px(6), 0))
         self.bar = ttk.Progressbar(f, mode="determinate")
         self.bar.grid(row=1, column=0, columnspan=4, sticky="we", pady=(self.px(12), self.px(4)))

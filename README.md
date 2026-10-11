@@ -28,21 +28,17 @@ Files count as the same when their name, size and a hash of their first MB all m
 ## Requirements
 
 - Windows 10 or 11 (it uses the Recycle Bin, Explorer and NTFS junctions)
-- Python 3.12 or newer
+- Python 3.12 or newer. Nothing else: it uses only the standard library.
 
 ## Install and run
 
 ```
 git clone https://github.com/machinewrapped/media-dupe-finder.git
 cd media-dupe-finder
-python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
-.venv\Scripts\python dupefinder.py
+python dupefinder.py
 ```
 
-A small window opens. Pick the folder to scan and press **Scan**. When the scan finishes, the selection page opens in your browser. Make your selections there and press **Commit**; progress is shown in the window. You can also pass the folder on the command line: `dupefinder.py D:\Media`.
-
-The only dependency, [sv-ttk](https://github.com/rdbende/Sun-Valley-ttk-theme), gives the window a Windows 11 look. Without it, the window falls back to the plain Tk theme.
+A small window opens. Pick the folder to scan and press **Scan**. When the scan finishes, the selection page opens in your browser. Make your selections there and press **Commit**; progress is shown in the window. You can also pass the folder on the command line: `python dupefinder.py D:\Media`. The last folder and your filter settings are remembered.
 
 ## How it stays safe
 
@@ -61,7 +57,7 @@ The only dependency, [sv-ttk](https://github.com/rdbende/Sun-Valley-ttk-theme), 
 ## Tests
 
 ```
-.venv\Scripts\python -m unittest
+python -m unittest
 ```
 
 ## Licence

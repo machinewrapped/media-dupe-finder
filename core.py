@@ -11,8 +11,6 @@ import stat
 from collections import Counter, defaultdict
 from ctypes import wintypes
 
-import tkinter.font as tkfont
-
 REPARSE_POINT = 0x400
 SKIP_DIRS = {"$recycle.bin", "system volume information"}
 CATS = [
@@ -390,25 +388,5 @@ def unique_path(p, is_dir):
     while os.path.lexists(f"{base} (dup {k}){ext}"):
         k += 1
     return f"{base} (dup {k}){ext}"
-
-
-# ---------------------------------------------------------------- GUI
-
-def setup_theme(win):
-    """Use sv-ttk (Windows 11 look) if installed. Its fonts are sized in pixels, so scale
-    them by the screen DPI. Returns (dpi scale factor, base font)."""
-    dpi = win.winfo_fpixels("1i") / 96
-    base = "TkDefaultFont"
-    try:
-        import sv_ttk
-        sv_ttk.set_theme("light")
-        for name in tkfont.names():
-            if name.startswith("SunValley"):
-                f = tkfont.nametofont(name)
-                f.configure(size=-round(abs(f.cget("size")) * dpi))
-        base = "SunValleyBodyFont"
-    except ImportError:
-        pass
-    return dpi, tkfont.nametofont(base)
 
 
