@@ -1,0 +1,534 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<title>Dupe Finder</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg:#ffffff; --fg:#1b1b1f; --muted:#6b6d75; --line:#e2e3e8; --panel:#f5f6f8; --accent:#2563eb;
+  --cur:#dbe6ff; --open:#f9fafc; --diff:#fff5d1; --marked:#e5f4e8; --move:#1d5fd1; --del:#c62828;
+  --inh-move:#cddcf8; --inh-del:#f6cfcf; --hover:#eef0f4; --colh: 34px;
+  --merge:#7c3aed; --inh-merge:#e6dafc;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg:#1d1e22; --fg:#e7e7ea; --muted:#9a9ca5; --line:#33353b; --panel:#25272c; --accent:#4f86f7;
+    --cur:#2b3d66; --open:#212226; --diff:#3b3420; --marked:#21382a; --inh-move:#2a3c62; --inh-del:#5c2c2c; --hover:#2c2e34;
+    --merge:#8b5cf6; --inh-merge:#3a2b62;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; background: var(--bg);
+       color: var(--fg); display: flex; flex-direction: column; }
+[hidden] { display: none !important; }
+header { background: var(--panel); border-bottom: 1px solid var(--line); }
+.top { display: flex; align-items: baseline; gap: 14px; padding: 10px 14px 4px; }
+h1 { font-size: 16px; margin: 0; white-space: nowrap; }
+#status { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.help { color: var(--muted); font-size: 13px; cursor: help; white-space: nowrap; border-bottom: 1px dotted var(--muted); }
+.filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 22px; padding: 6px 14px 10px; }
+.filters label { display: inline-flex; align-items: center; gap: 6px; }
+input[type=text], input[type=number], input[type=search] { font: inherit; color: var(--fg); background: var(--bg);
+       border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+input[type=number] { width: 5.5em; }
+#generic { width: 22em; font-family: Consolas, monospace; font-size: 12px; }
+#search { width: 18em; margin-left: auto; }
+.tabbar { display: flex; align-items: flex-end; gap: 2px; padding: 0 14px; }
+.tab { font: inherit; color: var(--muted); background: none; border: 1px solid transparent; border-bottom: none;
+       border-radius: 8px 8px 0 0; padding: 7px 14px; cursor: pointer; margin-bottom: -1px; }
+.tab:hover { color: var(--fg); background: var(--hover); }
+.tab.active { color: var(--fg); background: var(--bg); border-color: var(--line); font-weight: 600; }
+.count { display: inline-block; min-width: 1.7em; padding: 0 6px; margin-left: 6px; border-radius: 10px;
+         background: var(--line); font-size: 12px; font-weight: 600; text-align: center; }
+.tabbar .spacer { flex: 1; }
+.linkbtn { font: inherit; font-size: 13px; color: var(--accent); background: none; border: none; cursor: pointer; padding: 6px 4px; }
+main { flex: 1; overflow: auto; }
+.placeholder { color: var(--muted); padding: 24px; text-align: center; }
+
+/* group list: a header row per group, expanding into its copies */
+.grow { display: grid; grid-template-columns: 30px minmax(180px, 26%) 4.5em 7em 8em 5em minmax(0, 1fr);
+        align-items: center; }
+.grow > span { padding: 5px 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.r { text-align: right; } .c { text-align: center; }
+#colhead { position: sticky; top: 0; z-index: 3; height: var(--colh); background: var(--panel);
+           border-bottom: 1px solid var(--line); font-weight: 600; }
+#colhead span[data-sort] { cursor: pointer; user-select: none; }
+#colhead span.sorted::after { content: " ▾"; color: var(--muted); }
+#colhead span.sorted.asc::after { content: " ▴"; }
+.grp { border-bottom: 1px solid var(--line); }
+.ghead { cursor: pointer; }
+.ghead:hover { background: var(--hover); }
+.grp.marked > .ghead { background: var(--marked); }
+.grp.cur > .ghead { box-shadow: inset 3px 0 0 var(--accent); }
+.grp.open > .ghead { font-weight: 600; background: var(--cur); }
+.chev { color: var(--muted); text-align: center; transition: transform .12s; }
+.grp.open .chev { transform: rotate(90deg); }
+.ghead .paths { color: var(--muted); font-weight: normal; }
+.gbody { background: var(--open); padding: 4px 10px 14px 30px; border-top: 1px solid var(--line); }
+.gbody .loading { color: var(--muted); padding: 8px; }
+
+/* the copies of one group, side by side */
+table { border-collapse: separate; border-spacing: 0; width: 100%; table-layout: fixed; }
+th, td { padding: 4px 8px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+         border-bottom: 1px solid var(--line); }
+.dtab thead { position: sticky; top: var(--colh); z-index: 2; }
+.dtab thead th { background: var(--open); font-weight: 600; }
+.dtab th.where { white-space: normal; overflow-wrap: anywhere; vertical-align: bottom; padding-top: 8px; }
+.dtab tr.sub th { font-weight: normal; color: var(--muted); font-size: 12px; padding-top: 0; }
+.dtab th.gap, .dtab td.gap { background: var(--open) !important; border-bottom: none; padding: 0; }
+.dtab tr.dir td.name { font-weight: 600; }
+.dtab tr.diff td { background: var(--diff); }
+.dtab tr.small td { color: var(--muted); }
+.dtab td.cdiff { color: var(--del); font-weight: 600; }
+td.op { text-align: center; padding: 2px 3px; }
+td.op button { font: inherit; font-size: 12px; width: 100%; padding: 2px 0; border-radius: 5px; cursor: pointer;
+               border: 1px solid var(--line); background: var(--bg); color: var(--muted); }
+td.op button:hover:not(:disabled) { color: var(--fg); border-color: var(--muted); }
+td.op button.on.move { background: var(--move); border-color: var(--move); color: #fff; }
+td.op button.on.delete { background: var(--del); border-color: var(--del); color: #fff; }
+td.op button.inh { border-color: transparent; color: var(--fg); cursor: default; }
+td.op button.inh.move { background: var(--inh-move); }
+td.op button.inh.delete { background: var(--inh-del); }
+td.op button.na { opacity: .35; cursor: not-allowed; }
+td.op button.on.merge { background: var(--merge); border-color: var(--merge); color: #fff; }
+td.op button.inh.merge { background: var(--inh-merge); }
+.whererow { display: flex; align-items: flex-end; gap: 10px; }
+.whererow > span { flex: 1; min-width: 0; }
+button.cons { font: inherit; font-size: 12px; font-weight: 600; white-space: nowrap; padding: 3px 10px; border-radius: 6px;
+              cursor: pointer; border: 1px solid var(--merge); background: none; color: var(--merge); }
+button.cons:hover { background: var(--inh-merge); }
+button.cons.on { background: var(--merge); color: #fff; }
+
+footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; padding: 9px 14px;
+         background: var(--panel); border-top: 1px solid var(--line); }
+footer label { display: inline-flex; align-items: center; gap: 5px; }
+#folder { width: 18em; }
+#opcount { margin-left: auto; font-weight: 600; }
+button.btn { font: inherit; padding: 6px 16px; border-radius: 7px; border: 1px solid var(--line);
+             background: var(--bg); color: var(--fg); cursor: pointer; }
+button.btn:hover:not(:disabled) { background: var(--hover); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.1); }
+button.danger { background: var(--del); border-color: var(--del); color: #fff; font-weight: 600; }
+button:disabled { opacity: .5; cursor: default; }
+dialog { width: min(1150px, 94vw); max-height: 88vh; padding: 0; border: 1px solid var(--line); border-radius: 12px;
+         background: var(--bg); color: var(--fg); box-shadow: 0 12px 40px rgba(0,0,0,.3); }
+dialog::backdrop { background: rgba(0,0,0,.35); }
+dialog h2 { font-size: 16px; margin: 0 0 6px; }
+.dbody { padding: 18px 22px; overflow: auto; max-height: calc(88vh - 64px); }
+.dbtns { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 22px; border-top: 1px solid var(--line); }
+.warn { color: var(--del); font-weight: 600; white-space: pre-wrap; margin: 10px 0; padding: 10px 12px;
+        border: 1px solid var(--del); border-radius: 8px; }
+.note { color: var(--muted); white-space: pre-wrap; }
+.ops td { white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
+.ops td.kind { font-weight: 700; width: 5.5em; }
+.ops td.kind.delete { color: var(--del); } .ops td.kind.move { color: var(--move); } .ops td.kind.merge { color: var(--merge); }
+.ops td.size { width: 6.5em; text-align: right; }
+.ops .dest { color: var(--muted); }
+#busy { position: fixed; inset: 0; z-index: 10; display: flex; align-items: center; justify-content: center;
+        background: rgba(0,0,0,.35); }
+#busy .box { background: var(--bg); border-radius: 12px; padding: 22px 28px; max-width: 70vw;
+             box-shadow: 0 12px 40px rgba(0,0,0,.3); }
+#busytext { color: var(--muted); overflow-wrap: anywhere; margin-top: 6px; }
+#conn { position: fixed; top: 0; left: 0; right: 0; z-index: 20; background: var(--del); color: #fff;
+        padding: 8px 14px; font-weight: 600; text-align: center; }
+#toast { position: fixed; bottom: 70px; left: 50%; transform: translateX(-50%); background: #2b2d33; color: #fff;
+         padding: 9px 16px; border-radius: 8px; opacity: 0; transition: opacity .2s; pointer-events: none; max-width: 80vw; }
+#toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div id="conn" hidden>Lost contact with the Dupe Finder window. Is it still open?</div>
+<header>
+  <div class="top">
+    <h1>Dupe Finder</h1><span id="status"></span>
+    <span class="help" title="Click a group (or press Enter) to expand its copies side by side; several can be open at once.
+Click Move or Delete to select an item. Selecting a folder covers everything in it.
+Yellow rows differ between copies. A red ≠ size means same size but different contents (first MB compared).
+Grey files are under the size limit.
+Hover for full names. Double-click a name to open it in Explorer.
+Keys: Up/Down move through the list, Enter or Right expands, Left collapses.">How to use</span>
+  </div>
+  <div class="filters">
+    <label>Ignore files under <input id="minmb" type="number" min="0" step="any"> MB</label>
+    <label title="Folders with names matching this are only compared with folders whose parent has the same name too">
+      Generic folder names <input id="generic" type="text" spellcheck="false"></label>
+    <label title="If whole folders are identical, list only the top folder, not everything inside it">
+      <input id="collapse" type="checkbox"> Collapse identical subtrees</label>
+    <label title="Include collection or genre folders (no files of their own) in 'Same name, different contents'">
+      <input id="containers" type="checkbox"> Collection folders in "different contents"</label>
+    <input id="search" type="search" placeholder="Search names and paths">
+  </div>
+  <div class="tabbar"><nav id="tabs" style="display:flex;gap:2px"></nav><span class="spacer"></span>
+    <button id="collapseall" class="linkbtn">Collapse all</button></div>
+</header>
+<main id="main">
+  <div id="colhead" class="grow">
+    <span></span><span data-sort="name">Name</span><span data-sort="copies" class="r">Copies</span>
+    <span data-sort="size" class="r">Size</span><span data-sort="reclaim" class="r">Reclaimable</span>
+    <span data-sort="marked" class="c">Marked</span><span data-sort="paths">Locations</span>
+  </div>
+  <div id="list"></div>
+</main>
+<footer>
+  <span>Move to:</span>
+  <label><input type="radio" name="mode" value="drive" checked> <code>\_Duplicates</code> on the item's own drive</label>
+  <label><input type="radio" name="mode" value="folder"> Folder <input id="folder" type="text" placeholder="e.g. D:\Dupes" spellcheck="false"></label>
+  <label><input id="recycle" type="checkbox" checked> Delete to Recycle Bin</label>
+  <span id="opcount"></span>
+  <button id="clear" class="btn">Clear all</button>
+  <button id="commit" class="btn primary">Commit…</button>
+</footer>
+
+<dialog id="preview">
+  <div class="dbody">
+    <h2>Confirm operations</h2>
+    <div id="phead" class="note"></div>
+    <div id="pwarn"></div>
+    <table class="ops"><tbody id="pops"></tbody></table>
+  </div>
+  <div class="dbtns"><button id="pcancel" class="btn">Cancel</button><button id="pok" class="btn primary">OK</button></div>
+</dialog>
+
+<dialog id="result">
+  <div class="dbody"><h2 id="rtitle"></h2><div id="rbody" class="note"></div></div>
+  <div class="dbtns"><button id="rok" class="btn primary">OK</button></div>
+</dialog>
+
+<div id="busy" hidden><div class="box"><h2 id="busytitle" style="margin:0;font-size:16px"></h2>
+  <div id="busytext"></div>
+  <div class="note" style="margin-top:10px">Progress is also shown in the Dupe Finder window.</div></div></div>
+<div id="toast"></div>
+
+<script>
+const TOKEN = "__TOKEN__";
+const CATS = [["same", "Identical folders"], ["subset", "Same name, one a subset"],
+              ["other", "Same name, different contents"], ["renamed", "Renamed folders, same contents"],
+              ["files", "Files: same name & size"]];
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+let cat = "same", groups = [], visible = [], byI = new Map(), version = -1;
+let cur = null;               // key of the keyboard-focused group
+const expanded = new Set();   // keys of open groups (kept across reloads)
+let sortKey = "paths", sortDir = 1, busy = "", resultSeq = undefined, settingsLoaded = false;
+try { cat = localStorage.getItem("cat") || cat; } catch (e) {}
+
+async function api(path, body) {
+  const opt = body === undefined ? {headers: {"X-Token": TOKEN}}
+    : {method: "POST", headers: {"X-Token": TOKEN, "Content-Type": "application/json"}, body: JSON.stringify(body)};
+  const r = await fetch("/api/" + path, opt);
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+function toast(msg) {
+  const t = $("#toast");
+  t.textContent = msg; t.classList.add("show");
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove("show"), 3500);
+}
+
+// ---- tabs
+
+function renderTabs() {
+  $("#tabs").innerHTML = CATS.map(([c, label]) =>
+    `<button class="tab ${c === cat ? "active" : ""}" data-cat="${c}">${esc(label)}<span class="count">${groups.filter(g => g.cat === c).length}</span></button>`).join("");
+}
+$("#tabs").onclick = e => {
+  const b = e.target.closest("[data-cat]");
+  if (!b || b.dataset.cat === cat) return;
+  cat = b.dataset.cat;
+  try { localStorage.setItem("cat", cat); } catch (e) {}
+  cur = null;
+  renderTabs(); renderList();
+  $("#main").scrollTop = 0;
+};
+
+// ---- the list
+
+const SORTS = {name: g => g.name.toLowerCase(), copies: g => g.copies, size: g => g.size, reclaim: g => g.reclaim,
+               marked: g => g.marked, paths: locationKey};
+// Exactly what the Locations column shows (copies are already in path order), so the
+// first copy's folder groups things together and names sort alphabetically within it.
+function locationKey(g) {
+  if (!g._loc) g._loc = g.paths.map(p => p.toLowerCase()).join("\u0001");
+  return g._loc;
+}
+
+function groupHead(g) {
+  return `<span class="chev">▶</span><span title="${esc(g.name)}">${esc(g.name)}</span><span class="r">${g.copies}</span>` +
+    `<span class="r">${g.sizeH}</span><span class="r">${g.reclaimH}</span>` +
+    `<span class="c">${g.marked ? g.marked + "/" + g.copies : ""}</span>` +
+    `<span class="paths" title="${esc(g.paths.join("\n"))}">${esc(g.paths.join("   ·   "))}</span>`;
+}
+
+function renderList() {
+  const q = $("#search").value.trim().toLowerCase();
+  visible = groups.filter(g => g.cat === cat &&
+    (!q || g.name.toLowerCase().includes(q) || g.paths.some(p => p.toLowerCase().includes(q))));
+  const key = SORTS[sortKey];
+  visible.sort((a, b) => { const x = key(a), y = key(b); return (x < y ? -1 : x > y ? 1 : 0) * sortDir; });
+  $("#list").innerHTML = visible.map(g => {
+    const open = expanded.has(g.key);
+    return `<div class="grp ${open ? "open" : ""} ${g.marked ? "marked" : ""} ${g.key === cur ? "cur" : ""}" data-i="${g.i}">` +
+      `<div class="ghead grow">${groupHead(g)}</div>` +
+      (open ? `<div class="gbody"><div class="loading">Loading…</div></div>` : "") + `</div>`;
+  }).join("") || `<div class="placeholder">${groups.length ? "Nothing in this category." : "Nothing scanned yet."}</div>`;
+  for (const s of document.querySelectorAll("#colhead [data-sort]")) {
+    s.classList.toggle("sorted", s.dataset.sort === sortKey);
+    s.classList.toggle("asc", sortDir === 1);
+  }
+  for (const g of visible) if (expanded.has(g.key)) loadBody(g.i);
+}
+
+$("#colhead").onclick = e => {
+  const s = e.target.closest("[data-sort]");
+  if (!s) return;
+  if (s.dataset.sort === sortKey) sortDir = -sortDir;
+  else { sortKey = s.dataset.sort; sortDir = ["name", "paths"].includes(sortKey) ? 1 : -1; }
+  renderList();
+};
+$("#search").oninput = () => renderList();
+$("#collapseall").onclick = () => { expanded.clear(); renderList(); };
+
+const grpEl = i => document.querySelector(`.grp[data-i="${i}"]`);
+
+function setCur(g, scroll) {
+  cur = g.key;
+  for (const el of document.querySelectorAll(".grp.cur")) el.classList.remove("cur");
+  const el = grpEl(g.i);
+  if (!el) return;
+  el.classList.add("cur");
+  if (scroll) el.querySelector(".ghead").scrollIntoView({block: "nearest"});
+}
+
+function setOpen(g, open) {
+  const el = grpEl(g.i);
+  if (!el || open === expanded.has(g.key)) return;
+  if (open) {
+    expanded.add(g.key);
+    el.classList.add("open");
+    el.insertAdjacentHTML("beforeend", `<div class="gbody"><div class="loading">Loading…</div></div>`);
+    loadBody(g.i);
+  } else {
+    expanded.delete(g.key);
+    el.classList.remove("open");
+    el.querySelector(".gbody")?.remove();
+  }
+}
+
+async function loadBody(i) {
+  try { fillBody(i, await api("group?i=" + i)); } catch (e) { toast(e.message); }
+}
+
+function fillBody(i, d) {
+  const body = grpEl(i)?.querySelector(".gbody");
+  if (body) body.innerHTML = detailHTML(d);
+}
+
+function refreshOpenBodies(except) {
+  for (const g of visible) if (g.i !== except && expanded.has(g.key)) loadBody(g.i);
+}
+
+// ---- one group's copies
+
+function opButton(c, op) {
+  const label = op === "move" ? "Move" : "Delete";
+  // A merge (from "Consolidate here") shows in the Move column.
+  if (op === "move" && c.act === "merge")
+    return `<td class="op"><button class="on merge" data-id="${c.id}" data-op="merge" title="Will be moved into the consolidated copy; click to leave it where it is">Merge</button></td>`;
+  if (op === "move" && c.inh === "merge")
+    return `<td class="op"><button class="inh merge" disabled title="Merged as part of its parent folder">Merge</button></td>`;
+  if (c.blk) return `<td class="op"><button class="na" disabled title="${esc(c.blk)}">${label}</button></td>`;
+  if (c.inh) return c.inh === op
+    ? `<td class="op"><button class="inh ${op}" disabled title="Selected via a parent folder">${label}</button></td>`
+    : `<td class="op"><button class="na" disabled title="A parent folder is selected for ${c.inh}">${label}</button></td>`;
+  if (op === "delete" && c.act === "merge")
+    return `<td class="op"><button class="na" disabled>${label}</button></td>`;
+  return `<td class="op"><button class="${c.act === op ? "on " + op : ""}" data-id="${c.id}" data-op="${op}">${label}</button></td>`;
+}
+
+function detailHTML(d) {
+  const cols = d.members.map(() =>
+    '<col><col style="width:6.5em"><col style="width:5.2em"><col style="width:5.2em"><col style="width:16px">').join("");
+  let h = `<table class="dtab"><colgroup>${cols}</colgroup><thead><tr>`;
+  d.members.forEach((m, k) => {
+    const cons = !d.consolidate ? "" : m.target
+      ? `<button class="cons on" data-cons="${k}" title="Click to undo">✓ Consolidating here</button>`
+      : `<button class="cons" data-cons="${k}" title="Merge the other copies into this one: duplicates are deleted, anything missing here is moved in, and files that differ are left where they are">Consolidate here</button>`;
+    h += `<th colspan="4" class="where" title="${esc(m.path)}"><div class="whererow"><span>${esc(m.where)}</span>${cons}</div></th><th class="gap"></th>`;
+  });
+  h += '</tr><tr class="sub">' + d.members.map(() =>
+    '<th>Name</th><th class="r">Size</th><th colspan="2"></th><th class="gap"></th>').join("");
+  h += "</tr></thead><tbody>";
+  for (const row of d.rows) {
+    h += `<tr class="${row.dir ? "dir" : ""} ${row.diff ? "diff" : ""} ${row.small ? "small" : ""}">`;
+    for (const c of row.c) {
+      if (!c) { h += '<td></td><td></td><td></td><td></td><td class="gap"></td>'; continue; }
+      h += `<td class="name" data-id="${c.id}" style="padding-left:${0.5 + row.d * 1.4}em" title="${esc(c.tip)}">` +
+           `${esc(c.name)}${row.dir ? "\\" : ""}</td>` +
+           (row.cdiff ? `<td class="r cdiff" title="Same size, but the first MB differs: not the same file">≠ ${c.h}</td>`
+                      : `<td class="r">${c.h}</td>`) +
+           opButton(c, "move") + opButton(c, "delete") + '<td class="gap"></td>';
+    }
+    h += "</tr>";
+  }
+  return h + "</tbody></table>";
+}
+
+// ---- clicks and keys
+
+$("#list").onclick = async e => {
+  const grp = e.target.closest(".grp");
+  if (!grp) return;
+  const g = byI.get(+grp.dataset.i);
+  const b = e.target.closest("button[data-op], button[data-cons]");
+  if (b) {
+    if (busy) return;
+    try {
+      const r = b.dataset.cons !== undefined
+        ? await api("consolidate", {group: g.i, member: +b.dataset.cons})
+        : await api("toggle", {id: +b.dataset.id, op: b.dataset.op, group: g.i});
+      if (r.detail) fillBody(g.i, r.detail);
+      applyMarked(r);
+      refreshOpenBodies(g.i);  // a folder selection can show up in other open groups too
+      if (r.msg) toast(r.msg);
+    } catch (err) { toast(err.message); }
+    return;
+  }
+  if (e.target.closest(".ghead")) { setCur(g); setOpen(g, !expanded.has(g.key)); }
+};
+$("#list").ondblclick = e => {
+  const td = e.target.closest("td.name[data-id]");
+  if (td) api("open", {id: +td.dataset.id}).catch(err => toast(err.message));
+};
+
+document.addEventListener("keydown", e => {
+  if (e.target.closest("input, dialog, button") || !visible.length) return;
+  let k = visible.findIndex(g => g.key === cur);
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    k = k < 0 ? 0 : Math.max(0, Math.min(visible.length - 1, k + (e.key === "ArrowDown" ? 1 : -1)));
+    setCur(visible[k], true);
+  } else if (k >= 0 && (e.key === "Enter" || e.key === " ")) {
+    setOpen(visible[k], !expanded.has(visible[k].key));
+  } else if (k >= 0 && e.key === "ArrowRight") {
+    setOpen(visible[k], true);
+  } else if (k >= 0 && e.key === "ArrowLeft") {
+    setOpen(visible[k], false);
+  } else return;
+  e.preventDefault();
+});
+
+function applyMarked(r) {
+  for (const g of groups) {
+    g.marked = r.marked[g.i] || 0;
+    const el = grpEl(g.i);
+    if (el) {
+      el.classList.toggle("marked", !!g.marked);
+      el.querySelector(".ghead").innerHTML = groupHead(g);
+    }
+  }
+  $("#opcount").textContent = r.opcount;
+}
+
+async function loadGroups() {
+  groups = await api("groups");
+  byI = new Map(groups.map(g => [g.i, g]));
+  const keys = new Set(groups.map(g => g.key));
+  for (const k of [...expanded]) if (!keys.has(k)) expanded.delete(k);
+  renderTabs();
+  renderList();
+}
+
+// ---- settings
+
+function readSettings() {
+  return {min_mb: $("#minmb").value, generic: $("#generic").value,
+          collapse: $("#collapse").checked, containers: $("#containers").checked};
+}
+for (const id of ["minmb", "generic", "collapse", "containers"]) {
+  $("#" + id).addEventListener("change", async () => {
+    try {
+      const s = await api("settings", readSettings());
+      version = s.version;
+      await loadGroups();
+    } catch (e) { alert(e.message); }
+  });
+}
+
+// ---- commit
+
+function commitOpts() {
+  return {mode: document.querySelector("input[name=mode]:checked").value, folder: $("#folder").value,
+          recycle: $("#recycle").checked};
+}
+let lastPreview = null;
+$("#commit").onclick = async () => {
+  try { lastPreview = await api("preview", commitOpts()); } catch (e) { return alert(e.message); }
+  const p = lastPreview;
+  $("#phead").textContent = p.head;
+  $("#pwarn").innerHTML = p.warnings.map(w => `<div class="warn">${esc(w)}</div>`).join("");
+  $("#pops").innerHTML = p.ops.map(o =>
+    `<tr><td class="kind ${o.op}">${o.op.toUpperCase()}</td><td class="size">${o.size}</td>` +
+    `<td>${esc(o.path)} <span class="dest">(${o.what})</span>${o.dest ? `<div class="dest">→ ${esc(o.dest)}</div>` : ""}</td></tr>`).join("");
+  $("#pok").className = "btn " + (p.danger ? "danger" : "primary");
+  $("#pok").textContent = p.danger ? "Delete anyway" : "OK";
+  $("#preview").showModal();
+};
+$("#pcancel").onclick = () => $("#preview").close();
+$("#pok").onclick = async () => {
+  if (lastPreview.danger && !confirm("Some items will have NO copy left. Really go ahead?")) return;
+  $("#preview").close();
+  try { await api("commit", commitOpts()); poll(); } catch (e) { alert(e.message); }
+};
+$("#clear").onclick = async () => {
+  if (!confirm("Clear all selected operations?")) return;
+  try {
+    applyMarked(await api("clear", {}));
+    refreshOpenBodies(null);
+  } catch (e) { toast(e.message); }
+};
+$("#rok").onclick = () => $("#result").close();
+
+function showResult(r) {
+  $("#rtitle").textContent = `${r.done} operations done, ${r.failed} failed`;
+  $("#rbody").textContent = (r.errors.length ? r.errors.join("\n") + "\n\nFailed items are still selected; a rescan is advisable.\n\n" : "")
+    + "Log: " + r.log;
+  $("#result").showModal();
+}
+
+// ---- polling the window's state
+
+async function poll() {
+  clearTimeout(poll.timer);
+  try {
+    const s = await api("state");
+    $("#conn").hidden = true;
+    if (!settingsLoaded) {
+      $("#minmb").value = s.settings.min_mb; $("#generic").value = s.settings.generic;
+      $("#collapse").checked = s.settings.collapse; $("#containers").checked = s.settings.containers;
+      settingsLoaded = true;
+    }
+    $("#status").textContent = s.status;
+    $("#opcount").textContent = s.opcount;
+    busy = s.busy;
+    $("#busy").hidden = !busy;
+    $("#busytitle").textContent = busy === "scan" ? "Scanning…" : "Applying changes…";
+    $("#busytext").textContent = s.status;
+    $("#commit").disabled = !!busy || !s.scanned;
+    if (s.version !== version) { version = s.version; await loadGroups(); }
+    if (resultSeq !== undefined && s.result && s.result.seq !== resultSeq) showResult(s.result);
+    resultSeq = s.result ? s.result.seq : null;
+  } catch (e) {
+    $("#conn").hidden = false;
+  }
+  poll.timer = setTimeout(poll, busy ? 500 : 1500);
+}
+renderTabs();
+poll();
+</script>
+</body>
+</html>

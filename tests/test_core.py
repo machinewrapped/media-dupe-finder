@@ -1,0 +1,150 @@
+"""Scanning and duplicate analysis. Run from the repo root: python -m unittest"""
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import core  # noqa: E402
+
+MB = 1024 * 1024
+
+
+def mk(root, rel, size, first=b""):
+    p = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "wb") as f:
+        f.write(first)
+        f.truncate(size)
+    return p
+
+
+def junction(link, target):
+    subprocess.run(["cmd", "/c", "mklink", "/J", link, target], check=True, capture_output=True)
+
+
+def analyse(dirs, collapse=True, containers=False, generic=True):
+    gen = re.compile(core.DEFAULT_GENERIC, re.I) if generic else None
+    return core.analyse(dirs, {c: MB for c, _ in core.CATS}, gen, collapse, containers)
+
+
+def summary(groups, root):
+    return {(g.cat, g.name, tuple(os.path.relpath(m.path, root) for m in g.members)) for g in groups}
+
+
+class CoreTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+        core._hashes.clear()
+        core._idents.clear()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+
+class ScanTests(CoreTest):
+    def test_junction_alias_is_scanned_once(self):
+        drive, root = os.path.join(self.tmp, "drive"), os.path.join(self.tmp, "root")
+        mk(drive, r"A\Show\Season 1\ep1.mkv", 3 * MB)
+        mk(root, r"B\x.mkv", 1)
+        junction(os.path.join(root, "A"), os.path.join(drive, "A"))
+        junction(os.path.join(root, "C"), os.path.join(drive, "A", "Show"))  # points inside A
+
+        top, dirs, errors, aliases = core.scan(root)
+
+        self.assertEqual(errors, [])
+        # The junction into the middle of A is the alias, not A's own Show folder.
+        self.assertEqual(len(aliases), 1)
+        self.assertTrue(aliases[0].startswith(os.path.join(root, "C")))
+        self.assertIn(os.path.join(root, "A", "Show"), {d.path for d in dirs})
+        # Folders that are or contain a junction can't be moved or deleted as a whole.
+        self.assertEqual({os.path.relpath(d.path, root) for d in dirs if d.blocked}, {".", "A"})
+        self.assertEqual(top.nfiles, 2)
+
+
+class AnalysisTests(CoreTest):
+    def test_categories(self):
+        r = self.tmp
+        mk(r, r"A\Movie1\movie1.mkv", 2 * MB)
+        mk(r, r"A\Movie1\movie1.srt", 1000)       # under the size limit: ignored for matching
+        mk(r, r"B\Movie1\movie1.mkv", 2 * MB)
+        mk(r, r"B\Old\Movie1 Copy\movie1.mkv", 2 * MB)
+        mk(r, r"A\Show\Season 1\ep1.mkv", 3 * MB)
+        mk(r, r"A\Show\Season 1\ep2.mkv", 3 * MB)
+        mk(r, r"B\Show\Season 1\ep1.mkv", 3 * MB)
+        mk(r, r"A\Doc\x.mkv", 5 * MB)
+        mk(r, r"B\Doc\y.mkv", 5 * MB)
+        mk(r, r"A\ShowX\Season 2\a.mkv", 6 * MB)  # generic names under differently named parents
+        mk(r, r"B\ShowY\Season 2\b.mkv", 6 * MB)
+
+        _, dirs, _, _ = core.scan(r)
+        got = summary(analyse(dirs), r)
+
+        self.assertEqual(got, {
+            ("same", "Movie1", (r"A\Movie1", r"B\Movie1")),
+            ("renamed", "Movie1 | Movie1 Copy", (r"A\Movie1", r"B\Movie1", r"B\Old\Movie1 Copy")),
+            ("subset", "Show", (r"A\Show", r"B\Show")),
+            ("subset", "Season 1", (r"A\Show\Season 1", r"B\Show\Season 1")),
+            ("other", "Doc", (r"A\Doc", r"B\Doc")),
+            ("files", "ep1.mkv", (r"A\Show\Season 1\ep1.mkv", r"B\Show\Season 1\ep1.mkv")),
+        })
+
+    def test_identical_subtree_is_listed_once(self):
+        r = self.tmp
+        mk(r, r"P1\Film\film.mkv", 2 * MB)
+        mk(r, r"P2\Film\film.mkv", 2 * MB)
+        _, dirs, _, _ = core.scan(r)
+
+        collapsed = summary(analyse(dirs), r)
+        self.assertEqual(collapsed, {("renamed", "P1 | P2", ("P1", "P2"))})
+
+        expanded = {(c, n) for c, n, _ in summary(analyse(dirs, collapse=False), r)}
+        self.assertIn(("same", "Film"), expanded)
+        self.assertIn(("files", "film.mkv"), expanded)
+
+    def test_collection_folders_are_optional_in_other(self):
+        r = self.tmp
+        mk(r, r"Alt\[Coll]\Criminal Woman\cw.mkv", 8 * MB)
+        mk(r, r"Movies\[Coll]\Criminal Woman\cw-1080p.mkv", 58 * MB)
+        mk(r, r"New\[Coll]\Mako\mako.mkv", 66 * MB)
+        mk(r, r"New\[JAPAN]\[Coll]\Mako\mako.mkv", 66 * MB)
+        mk(r, r"New\[Coll]\Ballad\a.mkv", 48 * MB)         # so the two New collections differ
+        mk(r, r"New\[JAPAN]\[Coll]\Ballad\b.mkv", 13 * MB)
+        _, dirs, _, _ = core.scan(r)
+
+        names = {(g.cat, g.name) for g in analyse(dirs)}
+        self.assertIn(("same", "Mako"), names)  # not swallowed by the differing [Coll] folders
+        self.assertIn(("other", "Criminal Woman"), names)
+        self.assertNotIn(("other", "[Coll]"), names)
+        self.assertIn(("other", "[Coll]"), {(g.cat, g.name) for g in analyse(dirs, containers=True)})
+
+    def test_hard_links_are_not_duplicates(self):
+        r = self.tmp
+        a = mk(r, r"A\clip.mp4", 4 * MB)
+        os.makedirs(os.path.join(r, "B"))
+        os.link(a, os.path.join(r, "B", "clip.mp4"))
+        _, dirs, _, _ = core.scan(r)
+        self.assertEqual([g for g in analyse(dirs) if g.cat == "files"], [])
+
+    def test_first_mb_hash_separates_different_contents(self):
+        r = self.tmp
+        mk(r, r"X\Same\movie.mkv", 3 * MB)
+        mk(r, r"Y\Same\movie.mkv", 3 * MB)
+        mk(r, r"X\Retagged\movie.mkv", 3 * MB, b"TAG-v1")
+        mk(r, r"Y\Retagged\movie.mkv", 3 * MB, b"TAG-v2")
+        mk(r, r"X\Unique\only.mkv", 2 * MB)
+        _, dirs, _, _ = core.scan(r)
+
+        self.assertEqual(core.hash_candidates(dirs), 4)  # the unique file is never read
+        got = {(g.cat, g.name) for g in analyse(dirs)}
+        self.assertIn(("same", "Same"), got)
+        self.assertIn(("other", "Retagged"), got)
+        self.assertNotIn(("same", "Retagged"), got)
+
+
+if __name__ == "__main__":
+    unittest.main()

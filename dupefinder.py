@@ -1,0 +1,760 @@
+"""Dupe Finder: a small native window picks the root, scans and applies
+changes with progress; the selection UI is a local web page that opens when the scan is done.
+Run: .venv\\Scripts\\python.exe dupefinder.py [root]"""
+
+import ctypes
+import datetime
+import json
+import os
+import queue
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import webbrowser
+from collections import defaultdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+import core
+from core import (CAT_SHORT, CATS, DEFAULT_GENERIC, _block, _idents, analyse, build_rows,
+                  detach, finalize, hash_candidates, human, recycle_path, remove_path, scan, setup_theme,
+                  unique_path)
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MB = 1024 * 1024
+OPS = ("move", "delete", "merge")  # merge = move into another copy, set by "Consolidate here"
+CONSOLIDATE_CATS = ("subset", "other")
+PREFS_PATH = os.path.join(os.environ.get("APPDATA") or HERE, "media-dupe-finder", "prefs.json")
+
+
+def load_prefs():
+    """Last scanned folder and filter settings, remembered between runs."""
+    try:
+        with open(PREFS_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_prefs(**changes):
+    prefs = load_prefs()
+    prefs.update(changes)
+    try:
+        os.makedirs(os.path.dirname(PREFS_PATH), exist_ok=True)
+        with open(PREFS_PATH, "w", encoding="utf-8") as f:
+            json.dump(prefs, f, indent=2)
+    except OSError:
+        pass
+
+
+def remove_empty_dirs(path):
+    """Remove folders under and including path that are (now) empty, bottom-up.
+    Junctions and symlinks are never entered or removed. Returns the removed paths."""
+    removed = []
+
+    def rec(p):
+        try:
+            entries = list(os.scandir(p))
+        except OSError:
+            return False
+        empty = True
+        for e in entries:
+            if e.is_dir(follow_symlinks=False) and not e.is_junction() and not e.is_symlink():
+                empty = rec(e.path) and empty
+            else:
+                empty = False
+        if empty:
+            try:
+                os.rmdir(p)
+                removed.append(p)
+                return True
+            except OSError:
+                pass
+        return False
+
+    if not (os.path.islink(path) or os.path.isjunction(path)):
+        rec(path)
+    return removed
+
+
+class ApiError(Exception):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code = code
+
+
+# ---------------------------------------------------------------- model shared by window and server
+
+class Model:
+    """Scan results, analysis and selections. Server threads and the Tk thread both use
+    it, always under self.lock; file operations themselves run outside the lock."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.top, self.all_dirs, self.scan_root, self.groups = None, [], None, []
+        self.actions = {}  # node -> "move" | "delete" | "merge" (explicit selections only)
+        self.merge_dest = {}  # node -> where a "merge" moves it
+        self.merges = {}  # consolidation target copy -> {"sources", "nodes", "conflicts"}
+        self.ids, self.nodes = {}, {}  # node <-> integer id used by the page
+        self.settings = {"min_mb": 1.0, "generic": DEFAULT_GENERIC, "collapse": True, "containers": False}
+        self.settings.update({k: v for k, v in load_prefs().get("filters", {}).items() if k in self.settings})
+        self.version = 0  # bumped whenever the groups change; the page reloads on change
+        self.busy = ""    # "", "scan" or "apply"
+        self.status = "Choose a folder and press Scan in the Dupe Finder window."
+        self.result, self.result_seq = None, 0
+        self.on_commit = None
+
+    def nid(self, n):
+        i = self.ids.get(n)
+        if i is None:
+            i = self.ids[n] = len(self.nodes) + 1
+            self.nodes[i] = n
+        return i
+
+    def set_scan(self, root, top, all_dirs):
+        self.scan_root, self.top, self.all_dirs = root, top, all_dirs
+        self.actions.clear()
+        self.merge_dest.clear()
+        self.merges.clear()
+        self.ids.clear()
+        self.nodes.clear()
+        _idents.clear()
+        self.reanalyse()
+
+    def reanalyse(self):
+        s = self.settings
+        try:
+            t = int(float(s["min_mb"] or 0) * MB)
+            gen = re.compile(s["generic"], re.I) if s["generic"].strip() else None
+        except (ValueError, re.error) as e:
+            raise ApiError(400, f"Bad setting: {e}")
+        if self.top is not None:
+            self.groups = analyse(self.all_dirs, {c: t for c, _ in CATS}, gen, s["collapse"], s["containers"])
+        self.version += 1
+
+    # ---- selections
+
+    def inherited(self, n):
+        p = n.parent
+        while p is not None:
+            if p in self.actions:
+                return self.actions[p]
+            p = p.parent
+        return None
+
+    def effective(self, n):
+        return self.actions.get(n) or self.inherited(n)
+
+    @staticmethod
+    def is_under(n, ancestor):
+        p = n.parent
+        while p is not None:
+            if p is ancestor:
+                return True
+            p = p.parent
+        return False
+
+    def planned_ops(self):
+        return sorted(((n, op) for n, op in self.actions.items() if not self.inherited(n)),
+                      key=lambda x: x[0].path.lower())
+
+    def opcount(self):
+        ops = self.planned_ops()
+        parts = []
+        for op in OPS:
+            sel = [n for n, o in ops if o == op]
+            if sel:
+                parts.append(f"{len(sel)} to {op} ({human(sum(n.size for n in sel))})")
+        return ", ".join(parts) or "Nothing selected"
+
+    def marked(self, g):
+        if any(m in self.merges for m in g.members):
+            return len(g.members)
+        return sum(1 for m in g.members if self.effective(m))
+
+    def toggle(self, n, op):
+        if op == "merge":  # the Merge button only switches a merge off
+            if self.actions.get(n) == "merge":
+                del self.actions[n]
+            return ""
+        if n.is_dir and n.blocked:
+            return "That folder is or contains a junction; select the folders and files inside it instead."
+        if self.inherited(n):
+            return "Already covered by an operation on a parent folder; change it there."
+        if self.actions.get(n) == op:
+            del self.actions[n]
+        else:
+            self.actions[n] = op
+            if n.is_dir:
+                for k in [k for k in self.actions if k is not n and self.is_under(k, n)]:
+                    del self.actions[k]
+        return ""
+
+    # ---- payloads for the page
+
+    def state(self):
+        return {"version": self.version, "busy": self.busy, "status": self.status,
+                "scanned": self.top is not None, "settings": self.settings,
+                "opcount": self.opcount(), "result": self.result}
+
+    def groups_payload(self):
+        out = []
+        for i, g in enumerate(self.groups):
+            paths = [m.path for m in g.members]
+            out.append({"i": i, "cat": g.cat, "key": g.cat + "|" + "|".join(sorted(p.lower() for p in paths)),
+                        "name": g.name, "copies": len(g.members), "size": g.size, "sizeH": human(g.size),
+                        "reclaim": g.reclaim, "reclaimH": human(g.reclaim), "marked": self.marked(g),
+                        "paths": paths})
+        return out
+
+    def marked_map(self):
+        return {i: self.marked(g) for i, g in enumerate(self.groups)}
+
+    def cell(self, nd):
+        blk = ""
+        if nd.is_dir and nd.blocked:
+            blk = ("This folder is a junction" if nd.link else "This folder contains a junction") + \
+                  ": select the folders and files inside it instead"
+        size = f"{nd.size:,} bytes" + (f" in {nd.nfiles} files" if nd.is_dir else "")
+        return {"id": self.nid(nd), "name": nd.name + (" (junction)" if nd.is_dir and nd.link else ""),
+                "h": human(nd.size), "tip": f"{nd.name}\n{nd.path}\n{size}",
+                "act": self.actions.get(nd, ""), "inh": self.inherited(nd) or "", "blk": blk}
+
+    def detail(self, i):
+        try:
+            g = self.groups[i]
+        except (IndexError, TypeError):
+            raise ApiError(404, "That group no longer exists; the list has been refreshed.")
+        rows = []
+        for depth, is_dir, nodes in build_rows(g.members):
+            present = [nd for nd in nodes if nd is not None]
+            # Same size but the first MB differs: not really the same file.
+            cdiff = (not is_dir and len(present) > 1 and len({nd.size for nd in present}) == 1
+                     and len({nd.h for nd in present}) > 1)
+            rows.append({"d": depth, "dir": is_dir,
+                         "diff": len(present) < len(nodes) or len({nd.size for nd in present}) > 1 or cdiff,
+                         "cdiff": cdiff,
+                         "small": not is_dir and all(nd.size < g.min_size for nd in present),
+                         "c": [self.cell(nd) if nd is not None else None for nd in nodes]})
+        members = [{"where": (m.parent.path if m.parent is not None else m.path).rstrip("\\") + "\\",
+                    "path": m.path, "target": m in self.merges} for m in g.members]
+        return {"i": i, "members": members, "rows": rows, "consolidate": g.cat in CONSOLIDATE_CATS}
+
+    # ---- consolidation: merge the other copies of a group into one of them
+
+    def consolidate(self, i, k):
+        try:
+            g = self.groups[i]
+            target = g.members[k]
+        except (IndexError, TypeError):
+            raise ApiError(404, "That group no longer exists; the list has been refreshed.")
+        if g.cat not in CONSOLIDATE_CATS or not target.is_dir:
+            raise ApiError(400, "Consolidate only works on folder groups.")
+        if target in self.merges:
+            self._unmerge(target)
+            return "Consolidation undone."
+        for m in g.members:
+            if m in self.merges:
+                self._unmerge(m)
+        if self.effective(target):
+            return "This copy is itself selected to be moved or deleted; clear that first."
+        sources = [m for m in g.members if m is not target]
+        for s in sources:
+            if self.inherited(s):
+                return f"A parent folder of {s.path} is already selected; clear that first."
+            if self.is_under(s, target) or self.is_under(target, s):
+                return "One copy is inside the other; consolidate these by hand."
+        for n in [n for n in self.actions if any(n is s or self.is_under(n, s) for s in sources)]:
+            del self.actions[n]
+        nodes, conflicts = [], []
+
+        def put(n, op, dest=None):
+            self.actions[n] = op
+            nodes.append(n)
+            if dest:
+                self.merge_dest[n] = dest
+
+        def walk(src, tgt, tpath):
+            tf = {f.name.lower(): f for f in tgt.files} if tgt else {}
+            td = {d.name.lower(): d for d in tgt.dirs} if tgt else {}
+            for f in src.files:
+                t, key = tf.get(f.name.lower()), f.name.lower()
+                if key in td or (t is not None and (t.size, t.h) != (f.size, f.h)):
+                    conflicts.append(f.path)
+                elif t is None:
+                    put(f, "merge", os.path.join(tpath, f.name))
+                else:
+                    put(f, "delete")
+            for d in src.dirs:
+                t, key = td.get(d.name.lower()), d.name.lower()
+                if key in tf:
+                    conflicts.append(d.path + "\\")
+                elif t is None and not d.blocked:
+                    put(d, "merge", os.path.join(tpath, d.name))
+                else:
+                    walk(d, t, os.path.join(tpath, d.name))
+
+        for s in sources:
+            walk(s, target, target.path)
+        self.merges[target] = {"sources": sources, "nodes": nodes, "conflicts": conflicts}
+        merging = sum(1 for n in nodes if self.actions[n] == "merge")
+        dupes = len(nodes) - merging
+        msg = (f"Consolidating into {target.path}: {merging} to merge in, "
+               f"{dupes} duplicate{'' if dupes == 1 else 's'} to delete")
+        return msg + (f", {len(conflicts)} that differ{'s' if len(conflicts) == 1 else ''} left in place."
+                      if conflicts else ".")
+
+    def _unmerge(self, target):
+        for n in self.merges.pop(target)["nodes"]:
+            if self.actions.get(n) in ("merge", "delete"):
+                del self.actions[n]
+            self.merge_dest.pop(n, None)
+
+    def refresh_subtree(self, node):
+        """Re-read a folder from disk after files were merged into or out of it."""
+        try:
+            sub, _, _, _ = scan(node.path)
+        except OSError:
+            return
+        node.dirs, node.files = sub.dirs, sub.files
+        for c in node.dirs + node.files:
+            c.parent = node
+        if sub.blocked:
+            _block(node)
+
+    # ---- commit
+
+    def move_dest(self, n, mode, folder):
+        if mode == "drive":
+            drive, rest = os.path.splitdrive(os.path.realpath(n.path))
+            return os.path.join(drive + os.sep, "_Duplicates", rest.lstrip("\\/"))
+        return os.path.join(folder, os.path.relpath(n.path, self.scan_root))
+
+    def plan(self, opts):
+        ops = self.planned_ops()
+        mode, folder = opts.get("mode", "drive"), (opts.get("folder") or "").strip()
+        recycle = bool(opts.get("recycle", True))
+        if not ops:
+            raise ApiError(400, "Nothing selected.")
+        moves = any(op == "move" for _, op in ops)
+        if moves and mode == "folder" and not folder:
+            raise ApiError(400, "Choose a folder to move items to.")
+        warnings, danger = [], False
+        for g in self.groups:
+            if all(self.effective(m) == "delete" for m in g.members):
+                danger = True
+                warnings.append(f"ALL {len(g.members)} copies of '{g.name}' ({CAT_SHORT[g.cat]}) will be deleted:\n"
+                                + "\n".join(f"    {m.path}" for m in g.members))
+        if moves and mode == "folder" and os.path.abspath(folder).lower().startswith(
+                self.scan_root.lower().rstrip("\\") + "\\"):
+            warnings.append("The move folder is inside the scanned folder, so moved items will show up in future scans.")
+        for target, rec in self.merges.items():
+            if rec["conflicts"]:
+                shown = rec["conflicts"][:30]
+                warnings.append(f"{len(rec['conflicts'])} item(s) differ from what's already in {target.path}\\ "
+                                "and will be left where they are:\n" + "\n".join(f"    {p}" for p in shown)
+                                + ("\n    …" if len(rec["conflicts"]) > len(shown) else ""))
+        plan, rows, totals = [], [], defaultdict(int)
+        for n, op in ops:
+            dest = self.move_dest(n, mode, folder) if op == "move" else self.merge_dest.get(n)
+            if op == "merge" and not dest:
+                continue
+            plan.append((n, op, dest))
+            totals[op] += n.size
+            rows.append({"op": op, "size": human(n.size), "path": n.path + ("\\" if n.is_dir else ""),
+                         "what": f"folder, {n.nfiles} files" if n.is_dir else "file", "dest": dest})
+        cleanup = [s.path for rec in self.merges.values() for s in rec["sources"]]
+        head = (f"{len(plan)} operations: " + ", ".join(f"{op} {human(totals[op])}" for op in OPS if op in totals)
+                + ". Deletes go " + ("to the Recycle Bin (Windows asks if something can't be recycled)."
+                                     if recycle else "nowhere: they are PERMANENT.")
+                + (" Afterwards, folders left empty in the consolidated copies are removed." if cleanup else ""))
+        return plan, recycle, cleanup, {"head": head, "warnings": warnings, "danger": danger, "ops": rows}
+
+    def finish_apply(self, done, errors, logpath):
+        for n in done:
+            self.actions.pop(n, None)
+            self.merge_dest.pop(n, None)
+            detach(n)
+        for target, rec in self.merges.items():
+            self.refresh_subtree(target)
+            for s in rec["sources"]:
+                if os.path.isdir(s.path):
+                    self.refresh_subtree(s)
+                elif s.parent is not None and s in s.parent.dirs:
+                    detach(s)
+        self.merges.clear()
+        self.merge_dest = {n: d for n, d in self.merge_dest.items() if n in self.actions}
+        self.all_dirs = finalize(self.top)
+        hash_candidates(self.all_dirs)  # files re-read from disk, or new name+size matches
+        self.reanalyse()
+        self.busy = ""
+        self.result_seq += 1
+        self.result = {"seq": self.result_seq, "done": len(done), "failed": len(errors),
+                       "errors": errors[:50], "log": logpath}
+        self.status = f"{len(done)} operations done, {len(errors)} failed."
+
+    # ---- API dispatch
+
+    def api_get(self, path, q):
+        with self.lock:
+            if path == "/api/state":
+                return self.state()
+            if path == "/api/groups":
+                return self.groups_payload()
+            if path == "/api/group":
+                return self.detail(int(q.get("i", ["-1"])[0]))
+        raise ApiError(404, "Not found")
+
+    def api_post(self, path, body):
+        with self.lock:
+            if self.busy:
+                raise ApiError(409, "Busy " + ("scanning" if self.busy == "scan" else "applying changes") + "; try again shortly.")
+            if self.top is None:
+                raise ApiError(409, "Nothing scanned yet.")
+            if path == "/api/settings":
+                new = {"min_mb": str(body.get("min_mb", 1)), "generic": str(body.get("generic", "")),
+                       "collapse": bool(body.get("collapse", True)), "containers": bool(body.get("containers", False))}
+                old, self.settings = self.settings, new
+                try:
+                    self.reanalyse()
+                except ApiError:
+                    self.settings = old
+                    raise
+                save_prefs(filters=new)
+                return self.state()
+            if path == "/api/toggle":
+                n = self.nodes.get(body.get("id"))
+                if n is None or body.get("op") not in OPS:
+                    raise ApiError(404, "Unknown item; reload the page.")
+                msg = self.toggle(n, body["op"])
+                g = body.get("group")
+                return {"msg": msg, "opcount": self.opcount(), "marked": self.marked_map(),
+                        "detail": self.detail(g) if g is not None else None}
+            if path == "/api/consolidate":
+                g = body.get("group")
+                msg = self.consolidate(g, body.get("member"))
+                return {"msg": msg, "opcount": self.opcount(), "marked": self.marked_map(), "detail": self.detail(g)}
+            if path == "/api/clear":
+                self.actions.clear()
+                self.merge_dest.clear()
+                self.merges.clear()
+                return {"opcount": self.opcount(), "marked": self.marked_map()}
+            if path == "/api/preview":
+                return self.plan(body)[3]
+            if path == "/api/commit":
+                plan, recycle, cleanup, _ = self.plan(body)
+                self.busy, self.status = "apply", f"Applying {len(plan)} operations…"
+                self.on_commit(plan, recycle, cleanup)
+                return {"ok": True}
+            if path == "/api/open":
+                n = self.nodes.get(body.get("id"))
+                if n is None:
+                    raise ApiError(404, "Unknown item")
+                if n.is_dir:
+                    os.startfile(n.path)
+                else:
+                    subprocess.Popen(["explorer", "/select,", n.path])
+                return {"ok": True}
+        raise ApiError(404, "Not found")
+
+
+# ---------------------------------------------------------------- HTTP server
+
+def make_handler(app):
+    model = app.model
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send(self, code, obj=None, body=None, ctype="application/json"):
+            data = body if body is not None else json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _trusted(self):
+            # Localhost only, and a per-run token, so other web pages can't drive the server.
+            # The token travels in a custom header, which cross-site requests can't send
+            # without a CORS preflight that this server never approves.
+            return (self.headers.get("Host") == f"127.0.0.1:{app.port}"
+                    and secrets.compare_digest(self.headers.get("X-Token", ""), app.token))
+
+        def _call(self, fn, *args):
+            try:
+                self._send(200, fn(*args))
+            except ApiError as e:
+                self._send(e.code, {"error": str(e)})
+            except Exception as e:
+                self._send(500, {"error": f"{type(e).__name__}: {e}"})
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            if u.path == "/":
+                if self.headers.get("Host") != f"127.0.0.1:{app.port}" or \
+                        not secrets.compare_digest(parse_qs(u.query).get("t", [""])[0], app.token):
+                    return self._send(403, body=b"Forbidden", ctype="text/plain")
+                return self._send(200, body=PAGE.replace("__TOKEN__", app.token).encode(), ctype="text/html")
+            if not self._trusted():
+                return self._send(403, {"error": "Forbidden"})
+            self._call(model.api_get, u.path, parse_qs(u.query))
+
+        def do_POST(self):
+            origin = self.headers.get("Origin")
+            if not self._trusted() or (origin and origin != f"http://127.0.0.1:{app.port}"):
+                return self._send(403, {"error": "Forbidden"})
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            except ValueError:
+                return self._send(400, {"error": "Bad JSON"})
+            self._call(model.api_post, urlparse(self.path).path, body)
+
+    return Handler
+
+
+# ---------------------------------------------------------------- native window
+
+class Launcher(tk.Tk):
+    def __init__(self, root_dir):
+        super().__init__()
+        self.title("Dupe Finder")
+        self.dpi, self.base_font = setup_theme(self)
+        self.geometry(f"{self.px(900)}x{self.px(460)}")
+        self.model = Model()
+        self.model.on_commit = lambda plan, recycle, cleanup: self.q.put(("apply", plan, recycle, cleanup))
+        self.q = queue.Queue()
+        self.token = secrets.token_urlsafe(24)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self))
+        self.port = self.server.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}/?t={self.token}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.opened = False
+        self._build(root_dir)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.after(100, self._poll)
+
+    def px(self, n):
+        return int(n * self.dpi)
+
+    def _build(self, root_dir):
+        f = ttk.Frame(self, padding=self.px(12))
+        f.pack(fill="both", expand=True)
+        f.columnconfigure(1, weight=1)
+        ttk.Label(f, text="Folder to scan:").grid(row=0, column=0, sticky="w")
+        self.root_var = tk.StringVar(value=root_dir)
+        e = ttk.Entry(f, textvariable=self.root_var)
+        e.grid(row=0, column=1, sticky="we", padx=self.px(6))
+        e.bind("<Return>", lambda ev: self.start_scan())
+        ttk.Button(f, text="Browse…", command=self._browse).grid(row=0, column=2)
+        self.scan_btn = ttk.Button(f, text="Scan", command=self.start_scan, style="Accent.TButton")
+        self.scan_btn.grid(row=0, column=3, padx=(self.px(6), 0))
+        self.bar = ttk.Progressbar(f, mode="determinate")
+        self.bar.grid(row=1, column=0, columnspan=4, sticky="we", pady=(self.px(12), self.px(4)))
+        self.status = tk.StringVar(value="Choose a folder and press Scan. The selection page opens in your browser when the scan is done.")
+        ttk.Label(f, textvariable=self.status).grid(row=2, column=0, columnspan=4, sticky="w")
+        self.open_btn = ttk.Button(f, text="Open selection page", command=self._open_page, state="disabled")
+        self.open_btn.grid(row=3, column=0, columnspan=4, sticky="w", pady=self.px(8))
+        lf = ttk.Frame(f)
+        lf.grid(row=4, column=0, columnspan=4, sticky="nsew")
+        f.rowconfigure(4, weight=1)
+        self.log = tk.Text(lf, height=8, wrap="none", font=("Consolas", 9), state="disabled")
+        ys = ttk.Scrollbar(lf, orient="vertical", command=self.log.yview)
+        self.log.configure(yscrollcommand=ys.set)
+        ys.pack(side="right", fill="y")
+        self.log.pack(fill="both", expand=True)
+
+    def _browse(self):
+        d = filedialog.askdirectory(initialdir=self.root_var.get() or None)
+        if d:
+            self.root_var.set(os.path.normpath(d))
+
+    def _log(self, text):
+        self.log.configure(state="normal")
+        self.log.insert("end", text + "\n")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def _open_page(self):
+        webbrowser.open(self.url)
+
+    def _close(self):
+        if self.model.busy == "apply" and not messagebox.askyesno(
+                "Dupe Finder", "Changes are still being applied. Quit anyway?"):
+            return
+        self.server.shutdown()
+        for pending in self.tk.call("after", "info"):  # timers would fire into a destroyed window
+            self.after_cancel(pending)
+        self.destroy()
+
+    def _set_status(self, text):
+        self.status.set(text)
+        self.model.status = text
+
+    # ---- scan
+
+    def start_scan(self):
+        root = self.root_var.get().strip()
+        if self.model.busy:
+            return
+        if not os.path.isdir(root):
+            messagebox.showerror("Dupe Finder", f"Not a folder: {root}")
+            return
+        if self.model.actions and not messagebox.askyesno(
+                "Dupe Finder", "Rescanning clears the operations selected on the page. Continue?"):
+            return
+        save_prefs(root=root)
+        self.model.busy = "scan"
+        self.scan_btn.state(["disabled"])
+        self.bar.configure(mode="indeterminate")
+        self.bar.start(15)
+        self._set_status("Scanning…")
+
+        def work():
+            try:
+                core._hashes.clear()  # files may have changed since the last scan
+                res = scan(root, lambda n, p: self.q.put(("progress", f"Scanning… {n} folders  {p}", None)))
+                n = hash_candidates(res[1], lambda k, total, p: self.q.put(
+                    ("progress", f"Comparing contents (first MB) of possible duplicates… {k}/{total}  {p}", None)))
+                self.q.put(("logline", f"Compared the first MB of {n} files with a name+size match."))
+                self.q.put(("scanned", os.path.abspath(root), res))
+            except Exception as e:
+                self.q.put(("scanfail", f"Scan failed: {e}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_scanned(self, root, res):
+        top, all_dirs, errors, aliases = res
+        with self.model.lock:
+            self.model.set_scan(root, top, all_dirs)
+            self.model.busy = ""
+            counts = {c: sum(1 for g in self.model.groups if g.cat == c) for c, _ in CATS}
+        self.bar.stop()
+        self.bar.configure(mode="determinate", value=100)
+        self.scan_btn.state(["!disabled"])
+        msg = f"Scanned {len(all_dirs)} folders, {top.nfiles} files, {human(top.size)}."
+        self._log(f"{msg}  Groups: " + ", ".join(f"{CAT_SHORT[c]} {n}" for c, n in counts.items()))
+        if errors or aliases:
+            path = self._write_log("scan", ["UNREADABLE"] + errors + ["", "SKIPPED ALIASES (already reached by another path)"] + aliases)
+            self._log(f"{len(errors)} unreadable, {len(aliases)} aliased folders skipped; see {path}")
+        self._set_status(msg + "  Make your selections in the browser.")
+        self.open_btn.state(["!disabled"])
+        if not self.opened:
+            self.opened = True
+            self._open_page()
+
+    def _write_log(self, kind, lines):
+        os.makedirs(os.path.join(HERE, "logs"), exist_ok=True)
+        path = os.path.join(HERE, "logs", f"{kind}-{datetime.datetime.now():%Y%m%d-%H%M%S}.log")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        return path
+
+    # ---- apply
+
+    def _apply(self, plan, recycle, cleanup):
+        self.deiconify()
+        self.lift()
+        self.attributes("-topmost", True)
+        self.after(800, lambda: self.attributes("-topmost", False))
+        self.scan_btn.state(["disabled"])
+        self.bar.configure(mode="determinate", value=0, maximum=len(plan))
+        self._log(f"Applying {len(plan)} operations…")
+        os.makedirs(os.path.join(HERE, "logs"), exist_ok=True)
+        logpath = os.path.join(HERE, "logs", f"commit-{datetime.datetime.now():%Y%m%d-%H%M%S}.log")
+
+        def work():
+            done, errors = [], []
+            with open(logpath, "w", encoding="utf-8") as log:
+                for k, (n, op, dest) in enumerate(plan, 1):
+                    self.q.put(("progress", f"Applying {k}/{len(plan)}: {op} {n.path}", k - 1))
+                    try:
+                        if not os.path.lexists(n.path):
+                            raise FileNotFoundError("no longer exists")
+                        if op == "delete":
+                            (recycle_path if recycle else remove_path)(n.path)
+                            line = f"DELETED{' (recycled)' if recycle else ''}  {n.path}"
+                        elif op == "merge":
+                            if os.path.lexists(dest):
+                                raise FileExistsError(f"{dest} already exists")
+                            os.makedirs(os.path.dirname(dest), exist_ok=True)
+                            shutil.move(n.path, dest)
+                            line = f"MERGED  {n.path}  ->  {dest}"
+                        else:
+                            dest = unique_path(dest, n.is_dir)
+                            os.makedirs(os.path.dirname(dest), exist_ok=True)
+                            shutil.move(n.path, dest)
+                            line = f"MOVED  {n.path}  ->  {dest}"
+                        done.append(n)
+                    except Exception as e:
+                        errors.append(f"{op} {n.path}: {e}")
+                        line = f"FAILED {op}  {n.path}: {e}"
+                    log.write(line + "\n")
+                    log.flush()
+                    self.q.put(("logline", line))
+                for root in cleanup:
+                    for p in remove_empty_dirs(root):
+                        line = f"REMOVED EMPTY FOLDER  {p}"
+                        log.write(line + "\n")
+                        self.q.put(("logline", line))
+            self.q.put(("applied", done, errors, logpath))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_applied(self, done, errors, logpath):
+        with self.model.lock:
+            self.model.finish_apply(done, errors, logpath)
+        self.bar.configure(value=self.bar["maximum"])
+        self.scan_btn.state(["!disabled"])
+        msg = f"{len(done)} operations done, {len(errors)} failed. Log: {logpath}"
+        self._log(msg)
+        self._set_status(msg + ("  Failed items are still selected; a rescan is advisable." if errors else ""))
+
+    # ---- queue
+
+    def _poll(self):
+        try:
+            while True:
+                msg = self.q.get_nowait()
+                kind = msg[0]
+                if kind == "progress":
+                    self._set_status(msg[1])
+                    if msg[2] is not None:
+                        self.bar.configure(value=msg[2])
+                elif kind == "logline":
+                    self._log(msg[1])
+                elif kind == "scanned":
+                    self._on_scanned(*msg[1:])
+                elif kind == "scanfail":
+                    self.model.busy = ""
+                    self.bar.stop()
+                    self.scan_btn.state(["!disabled"])
+                    self._set_status(msg[1])
+                    messagebox.showerror("Dupe Finder", msg[1])
+                elif kind == "apply":
+                    self._apply(*msg[1:])
+                elif kind == "applied":
+                    self._on_applied(*msg[1:])
+        except queue.Empty:
+            pass
+        self.after(100, self._poll)
+
+
+# ---------------------------------------------------------------- the page
+
+with open(os.path.join(HERE, "page.html"), encoding="utf-8") as _f:
+    PAGE = _f.read()
+
+
+if __name__ == "__main__":
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+    Launcher(sys.argv[1] if len(sys.argv) > 1 else load_prefs().get("root", "")).mainloop()
