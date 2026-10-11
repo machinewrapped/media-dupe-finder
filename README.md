@@ -2,7 +2,7 @@
 
 Find duplicate files and folders that have piled up across a media library over the years, then move, delete or consolidate the extra copies. Nothing changes on disk until you review the full list of operations and confirm it.
 
-It was written for a Windows library made of [directory junctions](https://learn.microsoft.com/en-us/windows/win32/fileio/hard-links-and-junctions) pointing at several drives, and it handles junctions carefully. It works just as well on an ordinary folder tree.
+Point it at one or more folders, for example the media folders on each of your drives, and it finds duplicates within and across all of them. It handles [directory junctions](https://learn.microsoft.com/en-us/windows/win32/fileio/hard-links-and-junctions) carefully, so a library built from junctions pointing at several drives works too.
 
 ## What it finds
 
@@ -19,7 +19,7 @@ Files count as the same when their name, size and a hash of their first MB all m
 ## Features
 
 - Copies are shown side by side, aligned by relative path. Rows where the copies differ are highlighted.
-- **Move** a copy to a holding folder (by default `_Duplicates` on the same drive, so it's a quick rename), or **Delete** it (to the Recycle Bin by default). Selecting a folder covers everything in it.
+- **Move** a copy to a holding folder, or **Delete** it (to the Recycle Bin by default). Selecting a folder covers everything in it. By default, moved items go to `_Duplicates` on their own drive, so a move is a quick rename. You can choose one folder instead, where they keep their full original path under the drive letter (`D:\Movies\X` becomes `<folder>\D\Movies\X`).
 - **Consolidate here**, for folders with the same name but different contents: duplicates in the other copies are deleted, anything missing is moved into this copy, and files that differ are left alone for you to decide.
 - A preview of every operation before anything happens, with a warning if every copy of something would be deleted.
 - A log of every commit in `logs/`.
@@ -38,7 +38,7 @@ cd media-dupe-finder
 python dupefinder.py
 ```
 
-A small window opens. Pick the folder to scan and press **Scan**. When the scan finishes, the selection page opens in your browser. Make your selections there and press **Commit**; progress is shown in the window. You can also pass the folder on the command line: `python dupefinder.py D:\Media`. The last folder and your filter settings are remembered.
+A small window opens. Add the folders to scan and press **Scan**. When the scan finishes, the selection page opens in your browser. Make your selections there and press **Commit**; progress is shown in the window. You can also pass folders on the command line: `python dupefinder.py D:\Movies E:\Movies`. The folder list and your filter settings are remembered. A folder that's inside another folder on the list is skipped, since it's already covered.
 
 ## How it stays safe
 

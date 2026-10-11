@@ -143,7 +143,8 @@ class AppTest(unittest.TestCase):
 
         self.run_app(flow)
         self.assertFalse(os.path.exists(self.path(r"B\Show")))
-        self.assertTrue(os.path.exists(os.path.join(moved, r"A\Doc\x.mkv")))
+        drive, rest = os.path.splitdrive(self.path(r"A\Doc\x.mkv"))  # moves keep the full path under the drive letter
+        self.assertTrue(os.path.exists(os.path.join(moved, drive.rstrip(":"), rest.lstrip("\\"))))
         self.assertFalse(os.path.exists(self.path(r"A\Doc\x.mkv")))
 
     def test_consolidate_here(self):

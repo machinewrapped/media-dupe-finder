@@ -23,7 +23,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import core
 from core import (CAT_SHORT, CATS, DEFAULT_GENERIC, _block, _idents, analyse, build_rows,
-                  detach, finalize, hash_candidates, human, recycle_path, remove_path, scan,
+                  detach, finalize, hash_candidates, human, normalize_roots, recycle_path, remove_path, scan,
                   unique_path)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -97,7 +97,7 @@ class Model:
 
     def __init__(self):
         self.lock = threading.RLock()
-        self.top, self.all_dirs, self.scan_root, self.groups = None, [], None, []
+        self.top, self.all_dirs, self.scan_roots, self.groups = None, [], [], []
         self.actions = {}  # node -> "move" | "delete" | "merge" (explicit selections only)
         self.merge_dest = {}  # node -> where a "merge" moves it
         self.merges = {}  # consolidation target copy -> {"sources", "nodes", "conflicts"}
@@ -117,8 +117,8 @@ class Model:
             self.nodes[i] = n
         return i
 
-    def set_scan(self, root, top, all_dirs):
-        self.scan_root, self.top, self.all_dirs = root, top, all_dirs
+    def set_scan(self, roots, top, all_dirs):
+        self.scan_roots, self.top, self.all_dirs = roots, top, all_dirs
         self.actions.clear()
         self.merge_dest.clear()
         self.merges.clear()
@@ -242,7 +242,7 @@ class Model:
                          "cdiff": cdiff,
                          "small": not is_dir and all(nd.size < g.min_size for nd in present),
                          "c": [self.cell(nd) if nd is not None else None for nd in nodes]})
-        members = [{"where": (m.parent.path if m.parent is not None else m.path).rstrip("\\") + "\\",
+        members = [{"where": (os.path.dirname(m.path.rstrip("\\")) or m.path).rstrip("\\") + "\\",
                     "path": m.path, "target": m in self.merges} for m in g.members]
         return {"i": i, "members": members, "rows": rows, "consolidate": g.cat in CONSOLIDATE_CATS}
 
@@ -319,9 +319,12 @@ class Model:
     def refresh_subtree(self, node):
         """Re-read a folder from disk after files were merged into or out of it."""
         try:
-            sub, _, _, _ = scan(node.path)
+            vtop, _, _, _ = scan(node.path)
         except OSError:
             return
+        if not vtop.dirs:
+            return
+        sub = vtop.dirs[0]
         node.dirs, node.files = sub.dirs, sub.files
         for c in node.dirs + node.files:
             c.parent = node
@@ -334,7 +337,11 @@ class Model:
         if mode == "drive":
             drive, rest = os.path.splitdrive(os.path.realpath(n.path))
             return os.path.join(drive + os.sep, "_Duplicates", rest.lstrip("\\/"))
-        return os.path.join(folder, os.path.relpath(n.path, self.scan_root))
+        # Keep the full original path under the drive letter (or server_share), so items
+        # from different scanned folders can't collide: D:\Movies\X -> <folder>\D\Movies\X
+        drive, rest = os.path.splitdrive(n.path)
+        label = drive.replace(":", "").strip("\\/").replace("\\", "_").replace("/", "_")
+        return os.path.join(folder, label, rest.lstrip("\\/"))
 
     def plan(self, opts):
         ops = self.planned_ops()
@@ -351,9 +358,9 @@ class Model:
                 danger = True
                 warnings.append(f"ALL {len(g.members)} copies of '{g.name}' ({CAT_SHORT[g.cat]}) will be deleted:\n"
                                 + "\n".join(f"    {m.path}" for m in g.members))
-        if moves and mode == "folder" and os.path.abspath(folder).lower().startswith(
-                self.scan_root.lower().rstrip("\\") + "\\"):
-            warnings.append("The move folder is inside the scanned folder, so moved items will show up in future scans.")
+        dest_root = os.path.abspath(folder).lower().rstrip("\\") + "\\"
+        if moves and mode == "folder" and any(dest_root.startswith(r.lower().rstrip("\\") + "\\") for r in self.scan_roots):
+            warnings.append("The move folder is inside a scanned folder, so moved items will show up in future scans.")
         for target, rec in self.merges.items():
             if rec["conflicts"]:
                 shown = rec["conflicts"][:30]
@@ -524,8 +531,10 @@ def make_handler(app):
 # ---------------------------------------------------------------- native window
 
 class Launcher(tk.Tk):
-    def __init__(self, root_dir):
+    def __init__(self, roots=()):
         super().__init__()
+        if isinstance(roots, str):
+            roots = [roots]
         self.title("Dupe Finder")
         self.dpi = self.winfo_fpixels("1i") / 96  # fonts scale with the display; pixel sizes don't
         self.geometry(f"{self.px(900)}x{self.px(460)}")
@@ -538,29 +547,39 @@ class Launcher(tk.Tk):
         self.url = f"http://127.0.0.1:{self.port}/?t={self.token}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.opened = False
-        self._build(root_dir)
+        self._build(roots)
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.after(100, self._poll)
 
     def px(self, n):
         return int(n * self.dpi)
 
-    def _build(self, root_dir):
+    def _build(self, roots):
         f = ttk.Frame(self, padding=self.px(12))
         f.pack(fill="both", expand=True)
         f.columnconfigure(1, weight=1)
-        ttk.Label(f, text="Folder to scan:").grid(row=0, column=0, sticky="w")
-        self.root_var = tk.StringVar(value=root_dir)
-        e = ttk.Entry(f, textvariable=self.root_var)
-        e.grid(row=0, column=1, sticky="we", padx=self.px(6))
-        e.bind("<Return>", lambda ev: self.start_scan())
-        ttk.Button(f, text="Browse…", command=self._browse).grid(row=0, column=2)
+        ttk.Label(f, text="Folders to scan:").grid(row=0, column=0, sticky="nw", pady=self.px(2))
+        lb = ttk.Frame(f)
+        lb.grid(row=0, column=1, sticky="we", padx=self.px(6))
+        self.roots = tk.Listbox(lb, height=4, selectmode="extended", activestyle="none", exportselection=False)
+        rs = ttk.Scrollbar(lb, orient="vertical", command=self.roots.yview)
+        self.roots.configure(yscrollcommand=rs.set)
+        rs.pack(side="right", fill="y")
+        self.roots.pack(fill="both", expand=True)
+        for r in roots:
+            self.roots.insert("end", os.path.normpath(r))
+        self.roots.bind("<Delete>", lambda ev: self._remove_roots())
+        bf = ttk.Frame(f)
+        bf.grid(row=0, column=2, sticky="n")
+        ttk.Button(bf, text="Add…", command=self._add_root).pack(fill="x")
+        ttk.Button(bf, text="Remove", command=self._remove_roots).pack(fill="x", pady=(self.px(4), 0))
         self.scan_btn = ttk.Button(f, text="Scan", command=self.start_scan)
-        self.scan_btn.grid(row=0, column=3, padx=(self.px(6), 0))
+        self.scan_btn.grid(row=0, column=3, sticky="n", padx=(self.px(6), 0))
         self.bar = ttk.Progressbar(f, mode="determinate")
         self.bar.grid(row=1, column=0, columnspan=4, sticky="we", pady=(self.px(12), self.px(4)))
-        self.status = tk.StringVar(value="Choose a folder and press Scan. The selection page opens in your browser when the scan is done.")
-        ttk.Label(f, textvariable=self.status).grid(row=2, column=0, columnspan=4, sticky="w")
+        self.status = tk.StringVar(value="Add the folders to search for duplicates (across all of them) and press Scan. "
+                                         "The selection page opens in your browser when the scan is done.")
+        ttk.Label(f, textvariable=self.status, wraplength=self.px(860)).grid(row=2, column=0, columnspan=4, sticky="w")
         self.open_btn = ttk.Button(f, text="Open selection page", command=self._open_page, state="disabled")
         self.open_btn.grid(row=3, column=0, columnspan=4, sticky="w", pady=self.px(8))
         lf = ttk.Frame(f)
@@ -572,10 +591,18 @@ class Launcher(tk.Tk):
         ys.pack(side="right", fill="y")
         self.log.pack(fill="both", expand=True)
 
-    def _browse(self):
-        d = filedialog.askdirectory(initialdir=self.root_var.get() or None)
-        if d:
-            self.root_var.set(os.path.normpath(d))
+    def _root_list(self):
+        return list(self.roots.get(0, "end"))
+
+    def _add_root(self):
+        current = self._root_list()
+        d = filedialog.askdirectory(initialdir=current[-1] if current else None, mustexist=True)
+        if d and os.path.normpath(d).lower() not in (r.lower() for r in current):
+            self.roots.insert("end", os.path.normpath(d))
+
+    def _remove_roots(self):
+        for i in reversed(self.roots.curselection()):
+            self.roots.delete(i)
 
     def _log(self, text):
         self.log.configure(state="normal")
@@ -602,16 +629,23 @@ class Launcher(tk.Tk):
     # ---- scan
 
     def start_scan(self):
-        root = self.root_var.get().strip()
+        listed = self._root_list()
         if self.model.busy:
             return
-        if not os.path.isdir(root):
-            messagebox.showerror("Dupe Finder", f"Not a folder: {root}")
+        if not listed:
+            messagebox.showerror("Dupe Finder", "Add at least one folder to scan.")
+            return
+        missing = [r for r in listed if not os.path.isdir(r)]
+        if missing:
+            messagebox.showerror("Dupe Finder", "Not a folder:\n" + "\n".join(missing))
             return
         if self.model.actions and not messagebox.askyesno(
                 "Dupe Finder", "Rescanning clears the operations selected on the page. Continue?"):
             return
-        save_prefs(root=root)
+        save_prefs(roots=listed)
+        roots, dropped = normalize_roots(listed)
+        for d in dropped:
+            self._log(f"Skipping {d}: it's inside (or the same as) another folder on the list.")
         self.model.busy = "scan"
         self.scan_btn.state(["disabled"])
         self.bar.configure(mode="indeterminate")
@@ -621,25 +655,25 @@ class Launcher(tk.Tk):
         def work():
             try:
                 core._hashes.clear()  # files may have changed since the last scan
-                res = scan(root, lambda n, p: self.q.put(("progress", f"Scanning… {n} folders  {p}", None)))
+                res = scan(roots, lambda n, p: self.q.put(("progress", f"Scanning… {n} folders  {p}", None)))
                 n = hash_candidates(res[1], lambda k, total, p: self.q.put(
                     ("progress", f"Comparing contents (first MB) of possible duplicates… {k}/{total}  {p}", None)))
                 self.q.put(("logline", f"Compared the first MB of {n} files with a name+size match."))
-                self.q.put(("scanned", os.path.abspath(root), res))
+                self.q.put(("scanned", roots, res))
             except Exception as e:
                 self.q.put(("scanfail", f"Scan failed: {e}"))
         threading.Thread(target=work, daemon=True).start()
 
-    def _on_scanned(self, root, res):
+    def _on_scanned(self, roots, res):
         top, all_dirs, errors, aliases = res
         with self.model.lock:
-            self.model.set_scan(root, top, all_dirs)
+            self.model.set_scan(roots, top, all_dirs)
             self.model.busy = ""
             counts = {c: sum(1 for g in self.model.groups if g.cat == c) for c, _ in CATS}
         self.bar.stop()
         self.bar.configure(mode="determinate", value=100)
         self.scan_btn.state(["!disabled"])
-        msg = f"Scanned {len(all_dirs)} folders, {top.nfiles} files, {human(top.size)}."
+        msg = f"Scanned {len(all_dirs) - 1} folders, {top.nfiles} files, {human(top.size)}."  # minus the invisible top
         self._log(f"{msg}  Groups: " + ", ".join(f"{CAT_SHORT[c]} {n}" for c, n in counts.items()))
         if errors or aliases:
             path = self._write_log("scan", ["UNREADABLE"] + errors + ["", "SKIPPED ALIASES (already reached by another path)"] + aliases)
@@ -757,4 +791,6 @@ if __name__ == "__main__":
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
-    Launcher(sys.argv[1] if len(sys.argv) > 1 else load_prefs().get("root", "")).mainloop()
+    prefs = load_prefs()
+    remembered = prefs.get("roots") or ([prefs["root"]] if prefs.get("root") else [])  # "root": older prefs
+    Launcher(sys.argv[1:] or remembered).mainloop()

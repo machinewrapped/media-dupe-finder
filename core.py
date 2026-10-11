@@ -71,17 +71,47 @@ def _block(node):
         node = node.parent
 
 
-def scan(root, progress=None):
-    """Walk root following junctions. Each physical folder is scanned once; a second
-    path to an already-seen folder (junction alias or loop) is skipped. Junctions are
-    followed only after all ordinary folders, shortest target first, so a junction into
-    the middle of a tree that is also reached some other way becomes the alias."""
-    root = os.path.abspath(root)
-    top = DirNode(os.path.basename(root.rstrip("\\/")) or root, root, None)
-    ids = {top: os.path.realpath(root).lower()}
-    visited = {ids[top]}
+def normalize_roots(roots):
+    """Absolute, de-duplicated folders to scan. A folder inside another one on the list
+    (after resolving junctions) is dropped, since it's scanned as part of that one.
+    Returns (kept, dropped)."""
+    real = [(os.path.abspath(r), os.path.realpath(os.path.abspath(r)).lower().rstrip("\\") + "\\") for r in roots]
+    kept, dropped = [], []
+    for a, ra in real:
+        if any(ra != rb and ra.startswith(rb) for _, rb in real) or any(ra == rb for _, rb in kept):
+            dropped.append(a)
+        else:
+            kept.append((a, ra))
+    return [a for a, _ in kept], dropped
+
+
+def scan(roots, progress=None):
+    """Walk one or more folders, following junctions. They hang off an invisible top
+    folder (name and path ""), so duplicates are found across them. Each physical folder
+    is scanned once; a second path to an already-seen folder (junction alias or loop) is
+    skipped. Junctions are followed only after all ordinary folders, shortest target
+    first, so a junction into the middle of a tree that is also reached some other way
+    becomes the alias."""
+    if isinstance(roots, str):
+        roots = [roots]
+    top = DirNode("", "", None)
+    ids, visited = {}, set()
     errors, aliases = [], []
-    stack, links, count, seq = [top], [], 0, itertools.count()
+    stack, links, count, seq = [], [], 0, itertools.count()
+    for root in reversed(roots):  # the stack pops the first folder first
+        root = os.path.abspath(root)
+        key = os.path.realpath(root).lower()
+        if key in visited:
+            aliases.append(f"{root}  ->  {key}")
+            continue
+        visited.add(key)
+        node = DirNode(os.path.basename(root.rstrip("\\/")) or root, root, top)
+        ids[node] = key
+        top.dirs.insert(0, node)
+        if os.path.islink(root) or os.path.isjunction(root):
+            node.link = True
+            _block(node)
+        stack.append(node)
     while stack or links:
         if not stack:
             _, key, _, parent, name, path = heapq.heappop(links)

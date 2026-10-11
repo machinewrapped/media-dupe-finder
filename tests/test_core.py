@@ -62,8 +62,35 @@ class ScanTests(CoreTest):
         self.assertTrue(aliases[0].startswith(os.path.join(root, "C")))
         self.assertIn(os.path.join(root, "A", "Show"), {d.path for d in dirs})
         # Folders that are or contain a junction can't be moved or deleted as a whole.
-        self.assertEqual({os.path.relpath(d.path, root) for d in dirs if d.blocked}, {".", "A"})
+        self.assertEqual({os.path.relpath(d.path, root) for d in dirs if d.blocked and d.path}, {".", "A"})
         self.assertEqual(top.nfiles, 2)
+
+    def test_several_folders_are_compared_with_each_other(self):
+        d1, d2 = os.path.join(self.tmp, "Disk1"), os.path.join(self.tmp, "Disk2")
+        mk(d1, r"Films\Alien (1979)\alien.mkv", 8 * MB)
+        mk(d2, r"Old\Alien (1979)\alien.mkv", 8 * MB)
+        mk(d2, r"Old\Other\other.mkv", 2 * MB)
+
+        top, dirs, errors, aliases = core.scan([d1, d2])
+
+        self.assertEqual([d.path for d in top.dirs], [d1, d2])
+        self.assertEqual(top.path, "")
+        got = summary(analyse(dirs), self.tmp)
+        self.assertEqual(got, {("same", "Alien (1979)", (r"Disk1\Films\Alien (1979)", r"Disk2\Old\Alien (1979)"))})
+
+    def test_nested_and_repeated_folders_are_dropped(self):
+        a, b = os.path.join(self.tmp, "A"), os.path.join(self.tmp, "A", "B")
+        os.makedirs(b)
+        kept, dropped = core.normalize_roots([b, a, a + "\\"])
+        self.assertEqual(kept, [a])
+        self.assertEqual(dropped, [b, a])
+
+    def test_scanned_folders_may_themselves_be_duplicates(self):
+        d1, d2 = os.path.join(self.tmp, "x", "Movies"), os.path.join(self.tmp, "y", "Movies")
+        mk(d1, r"film.mkv", 3 * MB)
+        mk(d2, r"film.mkv", 3 * MB)
+        _, dirs, _, _ = core.scan([d1, d2])
+        self.assertEqual({(g.cat, g.name) for g in analyse(dirs)}, {("same", "Movies")})
 
 
 class AnalysisTests(CoreTest):
