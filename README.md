@@ -43,6 +43,9 @@ A small window opens. Add the folders to scan and press **Scan**. When the scan 
 ## How it stays safe
 
 - Nothing is moved or deleted until you confirm the preview.
+- Each operation is independent. If something fails (a locked file, say), it's reported and the rest carry on. Anything that has disappeared since the scan is logged as a warning and skipped.
+- Before deleting a duplicate during a consolidation, it checks that the copy being kept is still there and unchanged. If it isn't, the duplicate is kept.
+- Moves between drives copy first and remove the original only once the copy is complete. A failed copy is cleaned up.
 - Junctions are followed, but each physical folder is scanned once. A folder reachable through two paths is never reported as its own duplicate.
 - Folders that are, or contain, a junction can't be moved or deleted as a whole (removing a junction removes only the link). Act on the folders inside instead.
 - Hard links of one file aren't reported as copies.

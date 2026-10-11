@@ -499,8 +499,11 @@ $("#clear").onclick = async () => {
 $("#rok").onclick = () => $("#result").close();
 
 function showResult(r) {
-  $("#rtitle").textContent = `${r.done} operations done, ${r.failed} failed`;
-  $("#rbody").textContent = (r.errors.length ? r.errors.join("\n") + "\n\nFailed items are still selected; a rescan is advisable.\n\n" : "")
+  const warned = r.warned || 0, warnings = r.warnings || [];
+  $("#rtitle").textContent = `${r.done} operations done` + (warned ? `, ${warned} with warnings` : "") + `, ${r.failed} failed`;
+  $("#rbody").textContent =
+    (r.errors.length ? "Failed:\n" + r.errors.join("\n") + "\n\nFailed items are still selected; a rescan is advisable.\n\n" : "")
+    + (warnings.length ? "Warnings:\n" + warnings.join("\n") + "\n\n" : "")
     + "Log: " + r.log;
   $("#result").showModal();
 }

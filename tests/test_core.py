@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import core  # noqa: E402
@@ -171,6 +172,37 @@ class AnalysisTests(CoreTest):
         self.assertIn(("same", "Same"), got)
         self.assertIn(("other", "Retagged"), got)
         self.assertNotIn(("same", "Retagged"), got)
+
+
+class SafeMoveTests(CoreTest):
+    def cross_drive(self):
+        """Make os.rename behave as if dest were on another drive."""
+        err = OSError(None, "not the same device", None, core.ERROR_NOT_SAME_DEVICE)
+        return mock.patch.object(core.os, "rename", side_effect=err)
+
+    def test_failed_copy_leaves_no_partial_file(self):
+        src = mk(self.tmp, r"a\film.mkv", 2 * MB)
+        dest = os.path.join(self.tmp, "b", "film.mkv")
+        os.makedirs(os.path.dirname(dest))
+
+        def broken_copy(s, d, **kw):
+            with open(d, "wb") as f:
+                f.write(b"half")
+            raise OSError("disk full")
+        with self.cross_drive(), mock.patch.object(core.shutil, "copy2", side_effect=broken_copy):
+            with self.assertRaises(OSError):
+                core.safe_move(src, dest)
+        self.assertTrue(os.path.exists(src))
+        self.assertFalse(os.path.exists(dest))
+
+    def test_cross_drive_folder_move(self):
+        src = os.path.dirname(mk(self.tmp, r"a\Film\film.mkv", 2 * MB))
+        dest = os.path.join(self.tmp, "b", "Film")
+        os.makedirs(os.path.dirname(dest))
+        with self.cross_drive():
+            core.safe_move(src, dest)
+        self.assertFalse(os.path.exists(src))
+        self.assertEqual(os.path.getsize(os.path.join(dest, "film.mkv")), 2 * MB)
 
 
 if __name__ == "__main__":

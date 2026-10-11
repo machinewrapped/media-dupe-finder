@@ -23,7 +23,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import core
 from core import (CAT_SHORT, CATS, DEFAULT_GENERIC, _block, _idents, analyse, build_rows,
-                  detach, finalize, hash_candidates, human, normalize_roots, recycle_path, remove_path, scan,
+                  detach, finalize, hash_candidates, human, normalize_roots, recycle_path, remove_path, safe_move, scan,
                   unique_path)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -31,6 +31,18 @@ MB = 1024 * 1024
 OPS = ("move", "delete", "merge")  # merge = move into another copy, set by "Consolidate here"
 CONSOLIDATE_CATS = ("subset", "other")
 PREFS_PATH = os.path.join(os.environ.get("APPDATA") or HERE, "media-dupe-finder", "prefs.json")
+
+
+def still_there(path, size):
+    try:
+        return os.path.getsize(path) == size
+    except OSError:
+        return False
+
+
+def result_summary(done, warned, failed):
+    return (f"{done} operations done" + (f", {warned} with warnings" if warned else "")
+            + f", {failed} failed.")
 
 
 def load_prefs():
@@ -100,6 +112,7 @@ class Model:
         self.top, self.all_dirs, self.scan_roots, self.groups = None, [], [], []
         self.actions = {}  # node -> "move" | "delete" | "merge" (explicit selections only)
         self.merge_dest = {}  # node -> where a "merge" moves it
+        self.keep_ref = {}  # duplicate deleted by consolidation -> the copy it relies on being kept
         self.merges = {}  # consolidation target copy -> {"sources", "nodes", "conflicts"}
         self.ids, self.nodes = {}, {}  # node <-> integer id used by the page
         self.settings = {"min_mb": 1.0, "generic": DEFAULT_GENERIC, "collapse": True, "containers": False}
@@ -121,6 +134,7 @@ class Model:
         self.scan_roots, self.top, self.all_dirs = roots, top, all_dirs
         self.actions.clear()
         self.merge_dest.clear()
+        self.keep_ref.clear()
         self.merges.clear()
         self.ids.clear()
         self.nodes.clear()
@@ -274,11 +288,13 @@ class Model:
             del self.actions[n]
         nodes, conflicts = [], []
 
-        def put(n, op, dest=None):
+        def put(n, op, dest=None, keep=None):
             self.actions[n] = op
             nodes.append(n)
             if dest:
                 self.merge_dest[n] = dest
+            if keep:
+                self.keep_ref[n] = keep
 
         def walk(src, tgt, tpath):
             tf = {f.name.lower(): f for f in tgt.files} if tgt else {}
@@ -290,7 +306,7 @@ class Model:
                 elif t is None:
                     put(f, "merge", os.path.join(tpath, f.name))
                 else:
-                    put(f, "delete")
+                    put(f, "delete", keep=t)
             for d in src.dirs:
                 t, key = td.get(d.name.lower()), d.name.lower()
                 if key in tf:
@@ -315,6 +331,7 @@ class Model:
             if self.actions.get(n) in ("merge", "delete"):
                 del self.actions[n]
             self.merge_dest.pop(n, None)
+            self.keep_ref.pop(n, None)
 
     def refresh_subtree(self, node):
         """Re-read a folder from disk after files were merged into or out of it."""
@@ -372,7 +389,8 @@ class Model:
             dest = self.move_dest(n, mode, folder) if op == "move" else self.merge_dest.get(n)
             if op == "merge" and not dest:
                 continue
-            plan.append((n, op, dest))
+            keep = self.keep_ref.get(n) if op == "delete" else None
+            plan.append((n, op, dest, (keep.path, keep.size) if keep else None))
             totals[op] += n.size
             rows.append({"op": op, "size": human(n.size), "path": n.path + ("\\" if n.is_dir else ""),
                          "what": f"folder, {n.nfiles} files" if n.is_dir else "file", "dest": dest})
@@ -383,11 +401,15 @@ class Model:
                 + (" Afterwards, folders left empty in the consolidated copies are removed." if cleanup else ""))
         return plan, recycle, cleanup, {"head": head, "warnings": warnings, "danger": danger, "ops": rows}
 
-    def finish_apply(self, done, errors, logpath):
+    def finish_apply(self, done, errors, warnings, unselect, logpath):
         for n in done:
             self.actions.pop(n, None)
             self.merge_dest.pop(n, None)
             detach(n)
+        for n in unselect:  # skipped for safety: don't leave them selected for next time
+            self.actions.pop(n, None)
+            self.merge_dest.pop(n, None)
+        self.keep_ref.clear()
         for target, rec in self.merges.items():
             self.refresh_subtree(target)
             for s in rec["sources"]:
@@ -402,9 +424,9 @@ class Model:
         self.reanalyse()
         self.busy = ""
         self.result_seq += 1
-        self.result = {"seq": self.result_seq, "done": len(done), "failed": len(errors),
-                       "errors": errors[:50], "log": logpath}
-        self.status = f"{len(done)} operations done, {len(errors)} failed."
+        self.result = {"seq": self.result_seq, "done": len(done), "failed": len(errors), "warned": len(warnings),
+                       "errors": errors[:50], "warnings": warnings[:50], "log": logpath}
+        self.status = result_summary(len(done), len(warnings), len(errors))
 
     # ---- API dispatch
 
@@ -450,6 +472,7 @@ class Model:
             if path == "/api/clear":
                 self.actions.clear()
                 self.merge_dest.clear()
+                self.keep_ref.clear()
                 self.merges.clear()
                 return {"opcount": self.opcount(), "marked": self.marked_map()}
             if path == "/api/preview":
@@ -463,10 +486,15 @@ class Model:
                 n = self.nodes.get(body.get("id"))
                 if n is None:
                     raise ApiError(404, "Unknown item")
-                if n.is_dir:
-                    os.startfile(n.path)
-                else:
-                    subprocess.Popen(["explorer", "/select,", n.path])
+                if not os.path.lexists(n.path):
+                    raise ApiError(404, f"{n.path} no longer exists.")
+                try:
+                    if n.is_dir:
+                        os.startfile(n.path)
+                    else:
+                        subprocess.Popen(["explorer", "/select,", n.path])
+                except OSError as e:
+                    raise ApiError(500, f"Couldn't open {n.path}: {e}")
                 return {"ok": True}
         raise ApiError(404, "Not found")
 
@@ -618,6 +646,7 @@ class Launcher(tk.Tk):
                 "Dupe Finder", "Changes are still being applied. Quit anyway?"):
             return
         self.server.shutdown()
+        self.server.server_close()
         for pending in self.tk.call("after", "info"):  # timers would fire into a destroyed window
             self.after_cancel(pending)
         self.destroy()
@@ -685,10 +714,13 @@ class Launcher(tk.Tk):
             self._open_page()
 
     def _write_log(self, kind, lines):
-        os.makedirs(os.path.join(HERE, "logs"), exist_ok=True)
         path = os.path.join(HERE, "logs", f"{kind}-{datetime.datetime.now():%Y%m%d-%H%M%S}.log")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        except OSError as e:
+            return f"(log not written: {e})"
         return path
 
     # ---- apply
@@ -701,52 +733,101 @@ class Launcher(tk.Tk):
         self.scan_btn.state(["disabled"])
         self.bar.configure(mode="determinate", value=0, maximum=len(plan))
         self._log(f"Applying {len(plan)} operations…")
-        os.makedirs(os.path.join(HERE, "logs"), exist_ok=True)
         logpath = os.path.join(HERE, "logs", f"commit-{datetime.datetime.now():%Y%m%d-%H%M%S}.log")
+        threading.Thread(target=self._apply_work, args=(plan, recycle, cleanup, logpath), daemon=True).start()
 
-        def work():
-            done, errors = [], []
-            with open(logpath, "w", encoding="utf-8") as log:
-                for k, (n, op, dest) in enumerate(plan, 1):
-                    self.q.put(("progress", f"Applying {k}/{len(plan)}: {op} {n.path}", k - 1))
-                    try:
-                        if not os.path.lexists(n.path):
-                            raise FileNotFoundError("no longer exists")
-                        if op == "delete":
-                            (recycle_path if recycle else remove_path)(n.path)
-                            line = f"DELETED{' (recycled)' if recycle else ''}  {n.path}"
-                        elif op == "merge":
-                            if os.path.lexists(dest):
-                                raise FileExistsError(f"{dest} already exists")
-                            os.makedirs(os.path.dirname(dest), exist_ok=True)
-                            shutil.move(n.path, dest)
-                            line = f"MERGED  {n.path}  ->  {dest}"
-                        else:
-                            dest = unique_path(dest, n.is_dir)
-                            os.makedirs(os.path.dirname(dest), exist_ok=True)
-                            shutil.move(n.path, dest)
-                            line = f"MOVED  {n.path}  ->  {dest}"
-                        done.append(n)
-                    except Exception as e:
-                        errors.append(f"{op} {n.path}: {e}")
-                        line = f"FAILED {op}  {n.path}: {e}"
+    def _apply_work(self, plan, recycle, cleanup, logpath):
+        """Runs on a worker thread. Each operation is independent: one that fails is
+        recorded and the rest carry on. Whatever happens, it reports back at the end so
+        the window never stays busy."""
+        done, errors, warnings, unselect = [], [], [], []
+        log = None
+        try:
+            os.makedirs(os.path.dirname(logpath), exist_ok=True)
+            log = open(logpath, "w", encoding="utf-8")
+        except OSError as e:
+            self.q.put(("logline", f"WARNING  can't write the log file {logpath} ({e}); carrying on without it"))
+            logpath = "(not written)"
+
+        def record(line):
+            if log:
+                try:
                     log.write(line + "\n")
                     log.flush()
-                    self.q.put(("logline", line))
-                for root in cleanup:
-                    for p in remove_empty_dirs(root):
-                        line = f"REMOVED EMPTY FOLDER  {p}"
-                        log.write(line + "\n")
-                        self.q.put(("logline", line))
-            self.q.put(("applied", done, errors, logpath))
-        threading.Thread(target=work, daemon=True).start()
+                except OSError:
+                    pass
+            self.q.put(("logline", line))
 
-    def _on_applied(self, done, errors, logpath):
-        with self.model.lock:
-            self.model.finish_apply(done, errors, logpath)
+        def warn(op, path, why):
+            warnings.append(f"{op} {path}: {why}")
+            record(f"WARNING {op}  {path}: {why}")
+
+        try:
+            for k, (n, op, dest, keep) in enumerate(plan, 1):
+                self.q.put(("progress", f"Applying {k}/{len(plan)}: {op} {n.path}", k - 1))
+                try:
+                    if not os.path.lexists(n.path):
+                        # Already gone (removed or moved since the scan): nothing left to do.
+                        warn(op, n.path, "no longer exists, skipped")
+                        done.append(n)
+                        continue
+                    if keep and not still_there(*keep):
+                        # A consolidation duplicate: only delete it while the kept copy is intact.
+                        warn(op, n.path, f"NOT deleted, because the copy being kept ({keep[0]}) "
+                                         "is missing or has changed")
+                        unselect.append(n)
+                        continue
+                    if op == "delete":
+                        (recycle_path if recycle else remove_path)(n.path)
+                        line = f"DELETED{' (recycled)' if recycle else ''}  {n.path}"
+                    elif op == "merge":
+                        if os.path.lexists(dest):
+                            raise FileExistsError(f"{dest} already exists")
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        safe_move(n.path, dest)
+                        line = f"MERGED  {n.path}  ->  {dest}"
+                    else:
+                        dest = unique_path(dest, n.is_dir)
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        safe_move(n.path, dest)
+                        line = f"MOVED  {n.path}  ->  {dest}"
+                    done.append(n)
+                    record(line)
+                except Exception as e:
+                    errors.append(f"{op} {n.path}: {e}")
+                    record(f"FAILED {op}  {n.path}: {e}")
+            for root in cleanup:
+                try:
+                    for p in remove_empty_dirs(root):
+                        record(f"REMOVED EMPTY FOLDER  {p}")
+                except Exception as e:
+                    warn("tidy", root, f"couldn't remove empty folders ({e})")
+        except Exception as e:  # a bug, not a filesystem error: report it rather than hang
+            errors.append(f"Stopped early after an unexpected error: {e}")
+            record(f"FAILED  stopped early after an unexpected error: {e}")
+        finally:
+            if log:
+                try:
+                    log.close()
+                except OSError:
+                    pass
+            self.q.put(("applied", done, errors, warnings, unselect, logpath))
+
+    def _on_applied(self, done, errors, warnings, unselect, logpath):
+        try:
+            with self.model.lock:
+                self.model.finish_apply(done, errors, warnings, unselect, logpath)
+        except Exception as e:
+            errors = errors + [f"The changes were applied, but refreshing the results failed ({e}); please rescan."]
+            with self.model.lock:
+                self.model.busy = ""
+                self.model.result_seq += 1
+                self.model.result = {"seq": self.model.result_seq, "done": len(done), "failed": len(errors),
+                                     "warned": len(warnings), "errors": errors[-50:],
+                                     "warnings": warnings[:50], "log": logpath}
         self.bar.configure(value=self.bar["maximum"])
         self.scan_btn.state(["!disabled"])
-        msg = f"{len(done)} operations done, {len(errors)} failed. Log: {logpath}"
+        msg = result_summary(len(done), len(warnings), len(errors)) + f" Log: {logpath}"
         self._log(msg)
         self._set_status(msg + ("  Failed items are still selected; a rescan is advisable." if errors else ""))
 
@@ -755,29 +836,41 @@ class Launcher(tk.Tk):
     def _poll(self):
         try:
             while True:
-                msg = self.q.get_nowait()
-                kind = msg[0]
-                if kind == "progress":
-                    self._set_status(msg[1])
-                    if msg[2] is not None:
-                        self.bar.configure(value=msg[2])
-                elif kind == "logline":
-                    self._log(msg[1])
-                elif kind == "scanned":
-                    self._on_scanned(*msg[1:])
-                elif kind == "scanfail":
+                try:
+                    msg = self.q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    self._handle(msg)
+                except Exception as e:  # never let one bad message stop the window updating
                     self.model.busy = ""
                     self.bar.stop()
                     self.scan_btn.state(["!disabled"])
-                    self._set_status(msg[1])
-                    messagebox.showerror("Dupe Finder", msg[1])
-                elif kind == "apply":
-                    self._apply(*msg[1:])
-                elif kind == "applied":
-                    self._on_applied(*msg[1:])
-        except queue.Empty:
-            pass
-        self.after(100, self._poll)
+                    self._log(f"ERROR  while handling '{msg[0]}': {e}")
+                    self._set_status(f"Something went wrong ({e}); a rescan is advisable.")
+        finally:
+            self.after(100, self._poll)
+
+    def _handle(self, msg):
+        kind = msg[0]
+        if kind == "progress":
+            self._set_status(msg[1])
+            if msg[2] is not None:
+                self.bar.configure(value=msg[2])
+        elif kind == "logline":
+            self._log(msg[1])
+        elif kind == "scanned":
+            self._on_scanned(*msg[1:])
+        elif kind == "scanfail":
+            self.model.busy = ""
+            self.bar.stop()
+            self.scan_btn.state(["!disabled"])
+            self._set_status(msg[1])
+            messagebox.showerror("Dupe Finder", msg[1])
+        elif kind == "apply":
+            self._apply(*msg[1:])
+        elif kind == "applied":
+            self._on_applied(*msg[1:])
 
 
 # ---------------------------------------------------------------- the page

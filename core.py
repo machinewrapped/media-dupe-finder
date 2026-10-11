@@ -179,7 +179,10 @@ def finalize(top):
 
 
 def detach(n):
-    (n.parent.dirs if n.is_dir else n.parent.files).remove(n)
+    if n.parent is not None:
+        siblings = n.parent.dirs if n.is_dir else n.parent.files
+        if n in siblings:
+            siblings.remove(n)
 
 
 # ---------------------------------------------------------------- analysis
@@ -408,6 +411,38 @@ def remove_path(path):
         except PermissionError:
             os.chmod(path, stat.S_IWRITE)
             os.remove(path)
+
+
+ERROR_NOT_SAME_DEVICE = 17
+
+
+def safe_move(src, dest):
+    """Move src to dest, which must not exist yet. On the same drive it's a rename.
+    Across drives it copies, and removes the original only once the copy is complete.
+    A failed copy is cleaned up, so nothing half-copied is left behind."""
+    try:
+        os.rename(src, dest)
+        return
+    except OSError as e:
+        if getattr(e, "winerror", None) != ERROR_NOT_SAME_DEVICE:
+            raise
+    try:
+        if os.path.isdir(src) and not os.path.islink(src):
+            shutil.copytree(src, dest, symlinks=True)
+        else:
+            shutil.copy2(src, dest)
+    except BaseException:
+        if os.path.lexists(dest):  # it didn't exist before, so this is our partial copy
+            try:
+                remove_path(dest)
+            except OSError:
+                pass
+        raise
+    try:
+        remove_path(src)
+    except OSError as e:
+        raise OSError(f"copied to {dest}, but the original could not be fully removed ({e}); "
+                      "remove what's left of it by hand") from e
 
 
 def unique_path(p, is_dir):

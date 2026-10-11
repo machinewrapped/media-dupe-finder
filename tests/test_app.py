@@ -1,6 +1,7 @@
 """The local server and the apply step, driven through the HTTP API with the window hidden.
 Run from the repo root: python -m unittest"""
 
+import gc
 import json
 import os
 import sys
@@ -33,7 +34,8 @@ class Client:
             with urllib.request.urlopen(req) as r:
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
-            return e.code, e.read()
+            with e:
+                return e.code, e.read()
 
     def get(self, path):
         code, data = self.request(path)
@@ -93,6 +95,8 @@ class AppTest(unittest.TestCase):
                 app.after(0, app._close)
         threading.Thread(target=body, daemon=True).start()
         app.mainloop()
+        del app
+        gc.collect()  # free Tk objects here, on the main thread, not later on some worker thread
         if errors:
             raise errors[0]
 
@@ -177,6 +181,53 @@ class AppTest(unittest.TestCase):
         self.assertEqual(files, [r"A\Show\Season 1\ep1.mkv", r"A\Show\Season 1\ep2.mkv", r"A\Show\Season 1\ep3.mkv",
                                  r"A\Show\Season 2\s2e1.mkv", r"A\Show\notes.mkv", r"B\Show\notes.mkv"])
         self.assertFalse(os.path.exists(self.path(r"B\Show\Season 1")))  # emptied folders removed
+
+
+    def test_items_gone_before_commit_are_warnings_not_failures(self):
+        mk(self.root, r"A\Film\film.mkv", 3 * MB)
+        mk(self.root, r"B\Film\film.mkv", 3 * MB)
+        mk(self.root, r"A\Other\o.mkv", 2 * MB)
+        mk(self.root, r"B\Other\o.mkv", 2 * MB)
+        mk(self.root, r"A\Only in A\x.mkv", 2 * MB)  # so A and B themselves differ
+
+        def flow(c):
+            c.scan()
+            for name in ("Film", "Other"):
+                g = c.group(name)
+                d = c.get(f"/api/group?i={g['i']}")
+                c.post("/api/toggle", {"id": d["rows"][0]["c"][1]["id"], "op": "delete", "group": g["i"]})
+            os.remove(self.path(r"B\Film\film.mkv"))  # someone else got there first
+            os.rmdir(self.path(r"B\Film"))
+            c.post("/api/commit", {"mode": "drive", "recycle": False})
+            c.wait(lambda s: s["result"] is not None)
+            r = c.get("/api/state")["result"]
+            self.assertEqual((r["done"], r["warned"], r["failed"]), (2, 1, 0))
+            self.assertIn("no longer exists", r["warnings"][0])
+            self.assertEqual(c.get("/api/state")["opcount"], "Nothing selected")
+
+        self.run_app(flow)
+        self.assertFalse(os.path.exists(self.path(r"B\Other")))  # the rest still went ahead
+
+    def test_consolidate_keeps_duplicate_if_kept_copy_vanished(self):
+        mk(self.root, r"A\Show\ep1.mkv", 3 * MB)
+        mk(self.root, r"A\Show\ep2.mkv", 3 * MB)
+        mk(self.root, r"B\Show\ep1.mkv", 3 * MB)
+
+        def flow(c):
+            c.scan()
+            g = c.group("Show")
+            r = c.post("/api/consolidate", {"group": g["i"], "member": 0})
+            self.assertIn("1 duplicate to delete", r["msg"])
+            os.remove(self.path(r"A\Show\ep1.mkv"))  # the copy we were going to keep
+            c.post("/api/commit", {"mode": "drive", "recycle": False})
+            c.wait(lambda s: s["result"] is not None)
+            r = c.get("/api/state")["result"]
+            self.assertEqual((r["warned"], r["failed"]), (1, 0))
+            self.assertIn("NOT deleted", r["warnings"][0])
+            self.assertEqual(c.get("/api/state")["opcount"], "Nothing selected")  # not left selected
+
+        self.run_app(flow)
+        self.assertTrue(os.path.exists(self.path(r"B\Show\ep1.mkv")))
 
 
 if __name__ == "__main__":
