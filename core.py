@@ -238,9 +238,10 @@ class Group:
         self.cat, self.members, self.min_size = cat, members, min_size
         self.originals = set(originals)  # derived groups: the members the rules leave unchanged
         self.name = " | ".join(sorted({m.name for m in members}, key=str.lower))
+        # Size is the total across all copies; reclaim defaults to all but the largest.
         sizes = [m.size for m in members]
-        self.size = max(sizes)
-        self.reclaim = sum(sizes) - self.size if reclaim is None else reclaim
+        self.size = sum(sizes)
+        self.reclaim = self.size - max(sizes) if reclaim is None else reclaim
 
 
 def compute_sigs(all_dirs, t):
