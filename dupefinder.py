@@ -728,11 +728,33 @@ class Launcher(tk.Tk):
 
     # ---- apply
 
-    def _apply(self, plan, recycle, cleanup):
+    def _activate(self):
+        """Bring the window to the front *and* give it focus. Windows refuses
+        SetForegroundWindow from a background process, so briefly attach to the input
+        of the foreground window's thread (the browser), which lifts that restriction."""
         self.deiconify()
         self.lift()
+        try:
+            user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+            hwnd = int(self.wm_frame(), 16)
+            fg_thread = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None)
+            me = kernel32.GetCurrentThreadId()
+            attached = fg_thread and fg_thread != me and user32.AttachThreadInput(me, fg_thread, True)
+            try:
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            finally:
+                if attached:
+                    user32.AttachThreadInput(me, fg_thread, False)
+        except (AttributeError, OSError, ValueError):
+            pass
+        # Fallback if Windows still refused: at least show it above the browser.
         self.attributes("-topmost", True)
         self.after(800, lambda: self.attributes("-topmost", False))
+        self.focus_force()
+
+    def _apply(self, plan, recycle, cleanup):
+        self._activate()
         self.scan_btn.state(["disabled"])
         self.bar.configure(mode="determinate", value=0, maximum=len(plan))
         self._log(f"Applying {len(plan)} operations…")
