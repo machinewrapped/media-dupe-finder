@@ -213,6 +213,13 @@ def finalize(top):
     return order
 
 
+def ancestors(n):
+    n = n.parent
+    while n is not None:
+        yield n
+        n = n.parent
+
+
 def detach(n):
     if n.parent is not None:
         siblings = n.parent.dirs if n.is_dir else n.parent.files
@@ -376,6 +383,10 @@ def analyse(all_dirs, mins, generic_re, hide_covered, show_containers=False, der
             if sig[d] and d.parent is not None:
                 by[key(d)].append(d)
         for ms in by.values():
+            # A folder nested inside another member (Film\Film) is part of that member,
+            # not a separate copy: comparing them would also let Consolidate move a folder into itself.
+            ids = {id(m) for m in ms}
+            ms = [m for m in ms if not any(id(a) in ids for a in ancestors(m))]
             if len(ms) < 2 or len({sig[m] for m in ms}) < 2 or covered([m.parent for m in ms], sig):
                 continue
             # Collection/genre folders (no files of their own) differ in bulk; their

@@ -150,6 +150,16 @@ class AnalysisTests(CoreTest):
         self.assertNotIn(("other", "[Coll]"), names)
         self.assertIn(("other", "[Coll]"), {(g.cat, g.name) for g in analyse(dirs, containers=True)})
 
+    def test_folder_is_not_compared_with_its_own_subfolder(self):
+        r = self.tmp
+        mk(r, r"4K\Film (2025)\Film (2025)\film.mkv", 3 * MB)
+        mk(r, r"4K\Film (2025)\Sequel (2026)\sequel.mkv", 4 * MB)
+        mk(r, r"Movies\Film (2025)\film-1080p.mkv", 2 * MB)
+        _, dirs, _, _ = core.scan(r)
+        self.assertEqual({(g.cat, g.name, tuple(os.path.relpath(m.path, r) for m in g.members))
+                          for g in analyse(dirs) if g.name == "Film (2025)"},
+                         {("other", "Film (2025)", (r"4K\Film (2025)", r"Movies\Film (2025)"))})
+
     def test_derivatives_match_anywhere_and_mark_the_original(self):
         r = self.tmp
         mk(r, r"Movies\Film (2010)\Film.2010.mkv", 8 * MB)
