@@ -28,7 +28,7 @@ Point it at one or more folders and it finds duplicates within and across all of
 ## What you can do
 
 For each file or folder found , you can:
-- **Move** to a holding folder
+- **Move** to a holding folder: either `\_Duplicates` on the item's own drive (keeping its full path), or a folder you choose, where items land flat by name. On a name clash the parent folder's name is added, e.g. `Season 1 (Buffy The Vampire Slayer)`
 - **Delete** (optionally to the Recycle Bin).
 - **Consolidate here**, for folders with the same name but different contents:
   - duplicates in the other copies are deleted

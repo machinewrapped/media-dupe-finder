@@ -216,6 +216,21 @@ class AnalysisTests(CoreTest):
         self.assertNotIn(("same", "Retagged"), got)
 
 
+class UniquePathTests(CoreTest):
+    def test_collision_adds_parent_name_then_a_number(self):
+        d = self.tmp
+        os.makedirs(os.path.join(d, "Season 1"))
+        taken = set()
+        for want in ("Season 1 (Buffy)", "Season 1 (Buffy) (dup 2)"):
+            p = core.unique_path(os.path.join(d, "Season 1"), True, "Buffy", taken)
+            self.assertEqual(p, os.path.join(d, want))
+            taken.add(p.lower())
+        self.assertEqual(core.unique_path(os.path.join(d, "ep1.mkv"), False, "Buffy"), os.path.join(d, "ep1.mkv"))
+        mk(d, "ep1.mkv", 1)
+        self.assertEqual(core.unique_path(os.path.join(d, "ep1.mkv"), False, "Buffy"), os.path.join(d, "ep1 (Buffy).mkv"))
+        self.assertEqual(core.unique_path(os.path.join(d, "ep1.mkv"), False), os.path.join(d, "ep1 (dup 2).mkv"))
+
+
 class SafeMoveTests(CoreTest):
     def cross_drive(self):
         """Make os.rename behave as if dest were on another drive."""

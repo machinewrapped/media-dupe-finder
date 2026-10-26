@@ -513,12 +513,21 @@ def safe_move(src, dest):
                       "remove what's left of it by hand") from e
 
 
-def unique_path(p, is_dir):
-    if not os.path.lexists(p):
+def unique_path(p, is_dir, tag="", taken=()):
+    """p, or if that's in use, p with " (tag)" added (e.g. the parent folder's name),
+    then " (dup N)" as well. taken holds lowercased paths already promised to other items."""
+    def free(q):
+        return not os.path.lexists(q) and q.lower() not in taken
+
+    if free(p):
         return p
     base, ext = (p, "") if is_dir else os.path.splitext(p)
+    if tag:
+        base = f"{base} ({tag})"
+        if free(base + ext):
+            return base + ext
     k = 2
-    while os.path.lexists(f"{base} (dup {k}){ext}"):
+    while not free(f"{base} (dup {k}){ext}"):
         k += 1
     return f"{base} (dup {k}){ext}"
 

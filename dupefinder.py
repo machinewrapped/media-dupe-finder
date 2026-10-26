@@ -352,15 +352,16 @@ class Model:
 
     # ---- commit
 
-    def move_dest(self, n, mode, folder):
+    def move_dest(self, n, mode, folder, taken):
         if mode == "drive":
             drive, rest = os.path.splitdrive(os.path.realpath(n.path))
             return os.path.join(drive + os.sep, "_Duplicates", rest.lstrip("\\/"))
-        # Keep the full original path under the drive letter (or server_share), so items
-        # from different scanned folders can't collide: D:\Movies\X -> <folder>\D\Movies\X
-        drive, rest = os.path.splitdrive(n.path)
-        label = drive.replace(":", "").strip("\\/").replace("\\", "_").replace("/", "_")
-        return os.path.join(folder, label, rest.lstrip("\\/"))
+        # Flat: <folder>\X. If that name is taken, by something already there or by another item
+        # in this plan, the parent folder's name is added: <folder>\Season 1 (Buffy The Vampire Slayer)
+        parent = n.parent.name if n.parent is not None else ""
+        dest = unique_path(os.path.join(folder, n.name), n.is_dir, parent, taken)
+        taken.add(dest.lower())
+        return dest
 
     def plan(self, opts):
         ops = self.planned_ops()
@@ -386,9 +387,9 @@ class Model:
                 warnings.append(f"{len(rec['conflicts'])} item(s) differ from what's already in {target.path}\\ "
                                 "and will be left where they are:\n" + "\n".join(f"    {p}" for p in shown)
                                 + ("\n    …" if len(rec["conflicts"]) > len(shown) else ""))
-        plan, rows, totals = [], [], defaultdict(int)
+        plan, rows, totals, taken = [], [], defaultdict(int), set()
         for n, op in ops:
-            dest = self.move_dest(n, mode, folder) if op == "move" else self.merge_dest.get(n)
+            dest = self.move_dest(n, mode, folder, taken) if op == "move" else self.merge_dest.get(n)
             if op == "merge" and not dest:
                 continue
             keep = self.keep_ref.get(n) if op == "delete" else None
