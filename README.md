@@ -19,9 +19,11 @@ Point it at one or more folders and it finds duplicates within and across all of
 | Same name, different contents | Same name, but the contents differ (e.g. different rips of a film) |
 | Renamed folders, same contents | Different names, identical contents |
 | Files: same name & size | Single files duplicated outside any of the folder groups above |
+| Derivative files | Files whose names match once your rewrite rules are applied, e.g. `Film.x265.mkv` and `Film.mkv`, or `Song.mp3` and `Song.flac`. The copy the rules leave unchanged is marked Original |
 
 - Files count as the same when their name, size and a hash of their first MB all match. When a whole subtree is identical, only its top folder is listed.
 - Generic folder names (`Season 1`, `Extras`, `Subs`, … configurable) only match when their parent folders match too.
+- Derivative rules are edited under **Derivative rules…**, one `pattern => replacement` regex per line (a line without `=>` deletes what it matches). The defaults drop `x264`/`x265`/`h.264`/`hevc` tags and pair `.mp3` with `.flac`.
 
 ## What you can do
 
