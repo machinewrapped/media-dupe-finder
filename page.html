@@ -101,6 +101,9 @@ button.cons { font: inherit; font-size: 12px; font-weight: 600; white-space: now
               cursor: pointer; border: 1px solid var(--merge); background: none; color: var(--merge); }
 button.cons:hover { background: var(--inh-merge); }
 button.cons.on { background: var(--merge); color: #fff; }
+.origtag { font-size: 12px; font-weight: 600; color: var(--accent); white-space: nowrap; }
+#rules { display: block; width: 100%; height: 14em; margin: 10px 0 4px; font: 12px/1.5 Consolas, monospace; color: var(--fg);
+         background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; resize: vertical; }
 
 footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; padding: 9px 14px;
          background: var(--panel); border-top: 1px solid var(--line); }
@@ -149,6 +152,7 @@ dialog h2 { font-size: 16px; margin: 0 0 6px; }
 Click Move or Delete to select an item. Selecting a folder covers everything in it.
 Yellow rows differ between copies. A red ≠ size means same size but different contents (first MB compared).
 Grey files are under the size limit.
+Derivative files: names that the derivative rules rewrite to the same name; the copy the rules leave unchanged is marked as the original.
 Hover for full names. Double-click a name to open it in Explorer.
 Keys: Up/Down move through the list, Enter or Right expands, Left collapses.">How to use</span>
   </div>
@@ -160,6 +164,7 @@ Keys: Up/Down move through the list, Enter or Right expands, Left collapses.">Ho
       <input id="collapse" type="checkbox"> Collapse identical subtrees</label>
     <label title="Include collection or genre folders (no files of their own) in 'Same name, different contents'">
       <input id="containers" type="checkbox"> Collection folders in "different contents"</label>
+    <button id="editrules" class="linkbtn" title="Rules that decide which files count as derivatives of each other">Derivative rules…</button>
     <input id="search" type="search" placeholder="Search names and paths">
   </div>
   <div class="tabbar"><nav id="tabs" style="display:flex;gap:2px"></nav><span class="spacer"></span>
@@ -193,6 +198,20 @@ Keys: Up/Down move through the list, Enter or Right expands, Left collapses.">Ho
   <div class="dbtns"><button id="pcancel" class="btn">Cancel</button><button id="pok" class="btn primary">OK</button></div>
 </dialog>
 
+<dialog id="rulesdlg">
+  <div class="dbody">
+    <h2>Derivative rules</h2>
+    <div class="note">One rule per line: <code>pattern =&gt; replacement</code>. Patterns are regular expressions, case-insensitive;
+a line without <code>=&gt;</code> deletes whatever it matches. Lines starting with # are ignored.
+Every file name anywhere in the scan is rewritten by all the rules in order. Files whose rewritten names match
+(but whose real names differ) are listed together; the one the rules leave unchanged is the original.
+Example: <code>\.mp3$ =&gt; .flac</code> lists <code>Song.mp3</code> with <code>Song.flac</code>.</div>
+    <textarea id="rules" spellcheck="false"></textarea>
+    <div id="ruleserr" class="warn" hidden></div>
+  </div>
+  <div class="dbtns"><button id="rulescancel" class="btn">Cancel</button><button id="rulesok" class="btn primary">Save</button></div>
+</dialog>
+
 <dialog id="result">
   <div class="dbody"><h2 id="rtitle"></h2><div id="rbody" class="note"></div></div>
   <div class="dbtns"><button id="rok" class="btn primary">OK</button></div>
@@ -207,13 +226,13 @@ Keys: Up/Down move through the list, Enter or Right expands, Left collapses.">Ho
 const TOKEN = "__TOKEN__";
 const CATS = [["same", "Identical folders"], ["subset", "Same name, one a subset"],
               ["other", "Same name, different contents"], ["renamed", "Renamed folders, same contents"],
-              ["files", "Files: same name & size"]];
+              ["files", "Files: same name & size"], ["derived", "Derivative files"]];
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 let cat = "same", groups = [], visible = [], byI = new Map(), version = -1;
 let cur = null;               // key of the keyboard-focused group
 const expanded = new Set();   // keys of open groups (kept across reloads)
-let sortKey = "paths", sortDir = 1, busy = "", resultSeq = undefined, settingsLoaded = false;
+let sortKey = "paths", sortDir = 1, busy = "", resultSeq = undefined, settingsLoaded = false, derive = "";
 try { cat = localStorage.getItem("cat") || cat; } catch (e) {}
 
 async function api(path, body) {
@@ -359,7 +378,8 @@ function detailHTML(d) {
     const cons = !d.consolidate ? "" : m.target
       ? `<button class="cons on" data-cons="${k}" title="Click to undo">✓ Consolidating here</button>`
       : `<button class="cons" data-cons="${k}" title="Merge the other copies into this one: duplicates are deleted, anything missing here is moved in, and files that differ are left where they are">Consolidate here</button>`;
-    h += `<th colspan="4" class="where" title="${esc(m.path)}"><div class="whererow"><span>${esc(m.where)}</span>${cons}</div></th><th class="gap"></th>`;
+    const orig = m.orig ? `<span class="origtag" title="The derivative rules leave this name unchanged">Original</span>` : "";
+    h += `<th colspan="4" class="where" title="${esc(m.path)}"><div class="whererow"><span>${esc(m.where)}</span>${orig}${cons}</div></th><th class="gap"></th>`;
   });
   h += '</tr><tr class="sub">' + d.members.map(() =>
     '<th>Name</th><th class="r">Size</th><th colspan="2"></th><th class="gap"></th>').join("");
@@ -452,7 +472,7 @@ async function loadGroups() {
 
 function readSettings() {
   return {min_mb: $("#minmb").value, generic: $("#generic").value,
-          collapse: $("#collapse").checked, containers: $("#containers").checked};
+          collapse: $("#collapse").checked, containers: $("#containers").checked, derive};
 }
 for (const id of ["minmb", "generic", "collapse", "containers"]) {
   $("#" + id).addEventListener("change", async () => {
@@ -463,6 +483,27 @@ for (const id of ["minmb", "generic", "collapse", "containers"]) {
     } catch (e) { alert(e.message); }
   });
 }
+
+$("#editrules").onclick = () => {
+  $("#rules").value = derive;
+  $("#ruleserr").hidden = true;
+  $("#rulesdlg").showModal();
+};
+$("#rulescancel").onclick = () => $("#rulesdlg").close();
+$("#rulesok").onclick = async () => {
+  const old = derive;
+  derive = $("#rules").value;
+  try {
+    const s = await api("settings", readSettings());
+    version = s.version;
+    $("#rulesdlg").close();
+    await loadGroups();
+  } catch (e) {
+    derive = old;
+    $("#ruleserr").textContent = e.message;
+    $("#ruleserr").hidden = false;
+  }
+};
 
 // ---- commit
 
@@ -518,6 +559,7 @@ async function poll() {
     if (!settingsLoaded) {
       $("#minmb").value = s.settings.min_mb; $("#generic").value = s.settings.generic;
       $("#collapse").checked = s.settings.collapse; $("#containers").checked = s.settings.containers;
+      derive = s.settings.derive;
       settingsLoaded = true;
     }
     $("#status").textContent = s.status;

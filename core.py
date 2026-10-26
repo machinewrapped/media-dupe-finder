@@ -6,6 +6,7 @@ import hashlib
 import heapq
 import itertools
 import os
+import re
 import shutil
 import stat
 from collections import Counter, defaultdict
@@ -19,15 +20,49 @@ CATS = [
     ("other", "Same name, different contents"),
     ("renamed", "Renamed folders, same contents"),
     ("files", "Files: same name & size"),
+    ("derived", "Derivative files"),
 ]
 CAT_SHORT = {"files": "File", "same": "Identical", "subset": "Subset",
-             "other": "Differs", "renamed": "Renamed"}
+             "other": "Differs", "renamed": "Renamed", "derived": "Derived"}
 CAT_ORDER = {c: i for i, (c, _) in enumerate(CATS)}
 # Folders with names like these are only compared with folders whose parent
 # has the same name too, otherwise every "Season 1" matches every other one.
 DEFAULT_GENERIC = (r"^(season ?\d+|s\d+|specials?|extras?|featurettes?|subs?|subtitles?|"
                    r"samples?|bonus|trailers?|behind the scenes|deleted scenes|cd ?\d+|"
                    r"dis[ck] ?\d+|artwork|covers?|scans?|other|misc|new folder)$")
+# Rewrites that turn a derivative's file name into its original's: "pattern => replacement",
+# one per line. Files whose rewritten names match are grouped as derivatives of each other.
+DEFAULT_DERIVE = r"""# One rule per line: pattern => replacement. Patterns are regexes (case-insensitive);
+# a line without "=>" deletes what it matches. Lines starting with # are ignored.
+\s*[._-]?(?<=[\W_])(x26[45]|h\.?26[45]|hevc)\b
+# tidy up brackets that are left empty, e.g. "Film [x265].mkv"
+\s*(\[\]|\(\))
+\.mp3$ => .flac
+"""
+
+
+def parse_rules(text):
+    """Derivative rules as [(regex, replacement)]; ValueError names the bad line."""
+    rules = []
+    for k, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        pat, _, repl = (x.strip() for x in line.partition("=>"))
+        try:
+            rx = re.compile(pat, re.I)
+            # The empty alternative always matches, so this checks the replacement's group references.
+            re.compile(f"(?:{pat})|", re.I).sub(repl, "")
+        except (re.error, IndexError) as e:
+            raise ValueError(f"derivative rule on line {k} ({line}): {e}") from None
+        rules.append((rx, repl))
+    return rules
+
+
+def derive_key(name, rules):
+    for rx, repl in rules:
+        name = rx.sub(repl, name)
+    return name.lower()
 
 
 def human(n):
@@ -188,12 +223,13 @@ def detach(n):
 # ---------------------------------------------------------------- analysis
 
 class Group:
-    __slots__ = ("cat", "members", "name", "size", "reclaim", "min_size")
+    __slots__ = ("cat", "members", "name", "size", "reclaim", "min_size", "originals")
 
-    def __init__(self, cat, members, min_size, reclaim=None):
+    def __init__(self, cat, members, min_size, reclaim=None, originals=()):
         # Ordered by path, so a given location is always on the same side across groups.
         members = sorted(members, key=lambda m: m.path.lower())
         self.cat, self.members, self.min_size = cat, members, min_size
+        self.originals = set(originals)  # derived groups: the members the rules leave unchanged
         self.name = " | ".join(sorted({m.name for m in members}, key=str.lower))
         sizes = [m.size for m in members]
         self.size = max(sizes)
@@ -269,7 +305,7 @@ def file_ident(f):
     return _idents[p]
 
 
-def analyse(all_dirs, mins, generic_re, hide_covered, show_containers=False):
+def analyse(all_dirs, mins, generic_re, hide_covered, show_containers=False, derive_rules=()):
     sig_cache = {}
 
     def sigs(t):
@@ -353,6 +389,26 @@ def analyse(all_dirs, mins, generic_re, hide_covered, show_containers=False):
                 # Reclaimable = extra copies of files present at the same relative path.
                 counts = Counter(x for s in sets for x in s)
                 groups.append(Group(cat, ms, t, sum(size * (c - 1) for (_, size, _), c in counts.items())))
+
+    # Derivatives: files anywhere whose names the rules rewrite to the same thing.
+    if derive_rules:
+        t = mins["derived"]
+        by = defaultdict(list)
+        for d in all_dirs:
+            for f in d.files:
+                if f.size >= t:
+                    by[derive_key(f.name, derive_rules)].append((f.name.lower(), f))
+        for key, fl in by.items():
+            if len({name for name, _ in fl}) < 2:
+                continue
+            uniq = {}
+            for _, f in fl:
+                uniq.setdefault(file_ident(f), f)
+            ms = list(uniq.values())
+            orig = [f for f in ms if f.name.lower() == key]
+            # Reclaimable = the derivatives, when there's an original to keep.
+            reclaim = sum(f.size for f in ms if f not in orig) if orig else None
+            groups.append(Group("derived", ms, t, reclaim, orig))
     return groups
 
 

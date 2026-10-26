@@ -150,6 +150,38 @@ class AnalysisTests(CoreTest):
         self.assertNotIn(("other", "[Coll]"), names)
         self.assertIn(("other", "[Coll]"), {(g.cat, g.name) for g in analyse(dirs, containers=True)})
 
+    def test_derivatives_match_anywhere_and_mark_the_original(self):
+        r = self.tmp
+        mk(r, r"Movies\Film (2010)\Film.2010.mkv", 8 * MB)
+        mk(r, r"Encodes\Film.2010.x265.mkv", 3 * MB)
+        mk(r, r"Music\Album\01 Song.flac", 30 * MB)
+        mk(r, r"Phone\01 Song.mp3", 6 * MB)
+        mk(r, r"Movies\Other.mkv", 4 * MB)
+        mk(r, r"Movies\x265 Explained.mkv", 2 * MB)  # no separator before the tag: not a derivative
+        _, dirs, _, _ = core.scan(r)
+        gen = re.compile(core.DEFAULT_GENERIC, re.I)
+        groups = [g for g in core.analyse(dirs, {c: MB for c, _ in core.CATS}, gen, True, False,
+                                          core.parse_rules(core.DEFAULT_DERIVE)) if g.cat == "derived"]
+        self.assertEqual(summary(groups, r), {
+            ("derived", "01 Song.flac | 01 Song.mp3", (r"Music\Album\01 Song.flac", r"Phone\01 Song.mp3")),
+            ("derived", "Film.2010.mkv | Film.2010.x265.mkv",
+             (r"Encodes\Film.2010.x265.mkv", r"Movies\Film (2010)\Film.2010.mkv"))})
+        film = next(g for g in groups if g.name.startswith("Film"))
+        self.assertEqual([m.name for m in film.originals], ["Film.2010.mkv"])
+        self.assertEqual(film.reclaim, 3 * MB)
+
+    def test_derivative_rules_syntax(self):
+        rules = core.parse_rules("# comment\n\n  sample  \n" + r"(\d+)p => \1")
+        self.assertEqual(core.derive_key("Film.Sample.1080p.mkv", rules), "film..1080.mkv")
+        default = core.parse_rules(core.DEFAULT_DERIVE)
+        for name, key in [("Film [1080p.x265].mkv", "film [1080p].mkv"), ("Film (2010) [x265].mkv", "film (2010).mkv"),
+                          ("Interview x265.mkv", "interview.mkv"), ("Film.H.264-GRP.mkv", "film-grp.mkv"),
+                          ("x265 Explained.mkv", "x265 explained.mkv")]:
+            self.assertEqual(core.derive_key(name, default), key)
+        for bad in ("(", r"a => \2"):
+            with self.assertRaisesRegex(ValueError, "line 1"):
+                core.parse_rules(bad)
+
     def test_hard_links_are_not_duplicates(self):
         r = self.tmp
         a = mk(r, r"A\clip.mp4", 4 * MB)

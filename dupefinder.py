@@ -22,8 +22,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import core
-from core import (CAT_SHORT, CATS, DEFAULT_GENERIC, _block, _idents, analyse, build_rows,
-                  detach, finalize, hash_candidates, human, normalize_roots, recycle_path, remove_path, safe_move, scan,
+from core import (CAT_SHORT, CATS, DEFAULT_DERIVE, DEFAULT_GENERIC, _block, _idents, analyse, build_rows,
+                  detach, finalize, hash_candidates, human, normalize_roots, parse_rules, recycle_path, remove_path, safe_move, scan,
                   unique_path)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -115,7 +115,8 @@ class Model:
         self.keep_ref = {}  # duplicate deleted by consolidation -> the copy it relies on being kept
         self.merges = {}  # consolidation target copy -> {"sources", "nodes", "conflicts"}
         self.ids, self.nodes = {}, {}  # node <-> integer id used by the page
-        self.settings = {"min_mb": 1.0, "generic": DEFAULT_GENERIC, "collapse": True, "containers": False}
+        self.settings = {"min_mb": 1.0, "generic": DEFAULT_GENERIC, "collapse": True, "containers": False,
+                         "derive": DEFAULT_DERIVE}
         self.settings.update({k: v for k, v in load_prefs().get("filters", {}).items() if k in self.settings})
         self.version = 0  # bumped whenever the groups change; the page reloads on change
         self.busy = ""    # "", "scan" or "apply"
@@ -146,10 +147,11 @@ class Model:
         try:
             t = int(float(s["min_mb"] or 0) * MB)
             gen = re.compile(s["generic"], re.I) if s["generic"].strip() else None
+            rules = parse_rules(s["derive"])
         except (ValueError, re.error) as e:
             raise ApiError(400, f"Bad setting: {e}")
         if self.top is not None:
-            self.groups = analyse(self.all_dirs, {c: t for c, _ in CATS}, gen, s["collapse"], s["containers"])
+            self.groups = analyse(self.all_dirs, {c: t for c, _ in CATS}, gen, s["collapse"], s["containers"], rules)
         self.version += 1
 
     # ---- selections
@@ -257,7 +259,7 @@ class Model:
                          "small": not is_dir and all(nd.size < g.min_size for nd in present),
                          "c": [self.cell(nd) if nd is not None else None for nd in nodes]})
         members = [{"where": (os.path.dirname(m.path.rstrip("\\")) or m.path).rstrip("\\") + "\\",
-                    "path": m.path, "target": m in self.merges} for m in g.members]
+                    "path": m.path, "target": m in self.merges, "orig": m in g.originals} for m in g.members]
         return {"i": i, "members": members, "rows": rows, "consolidate": g.cat in CONSOLIDATE_CATS}
 
     # ---- consolidation: merge the other copies of a group into one of them
@@ -448,7 +450,8 @@ class Model:
                 raise ApiError(409, "Nothing scanned yet.")
             if path == "/api/settings":
                 new = {"min_mb": str(body.get("min_mb", 1)), "generic": str(body.get("generic", "")),
-                       "collapse": bool(body.get("collapse", True)), "containers": bool(body.get("containers", False))}
+                       "collapse": bool(body.get("collapse", True)), "containers": bool(body.get("containers", False)),
+                       "derive": str(body.get("derive", self.settings["derive"]))}
                 old, self.settings = self.settings, new
                 try:
                     self.reanalyse()
